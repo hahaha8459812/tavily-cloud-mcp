@@ -128,6 +128,8 @@ npm start           # 启动，默认端口 8080
 
 `web_search` 还支持 AI 按每次查询传入的检索参数：`topic`、`time_range`、`start_date`/`end_date`、`exact_match`、`include_domains`/`exclude_domains`、`include_domains_mode`（restrict/prefer）、`language`、`filter_by_language`、`max_age_hours`（-1~720，0 总是实时抓取）、`include_published_date`、`filter_by_published_date`。其中 `include_domains_mode` 需同时提供 `include_domains`，`filter_by_language=true` 需同时提供 `language`，否则工具直接报错。Tavily 返回的 4xx/5xx 错误会把官方 `detail.error` 原文透出给调用方；434（实时抓取容量不足）会附带“稍后重试或去掉 max_age_hours”的提示。
 
+`web_extract` 支持 `include_published_date`（每条结果返回发布日期）；`web_crawl` 支持 `chunks_per_source`（1-5，需同时提供 `instructions`，否则直接报错）；`research_create` 支持 `files` 附件（最多 5 个 `.txt`/`.md`/`.json` 文件，`data` 为 base64 内容）与 `output_schema`（要求结构化研究结果，必须包含 `properties`，可选 `required`）。
+
 ## 开发与测试
 
 ```bash

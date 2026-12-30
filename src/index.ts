@@ -306,6 +306,10 @@ function createMcpServer(): McpServer {
           .string()
           .optional()
           .describe("提取意图描述，用于对内容块按相关性重排"),
+        include_published_date: z
+          .boolean()
+          .optional()
+          .describe("每条提取结果返回 published_date（beta；无法识别日期时为 null）"),
         chunks_per_source: z
           .number()
           .int()
@@ -321,7 +325,7 @@ function createMcpServer(): McpServer {
           .describe("单次提取超时秒数，1-60"),
       },
     },
-    async ({ urls, query, chunks_per_source, timeout }) => {
+    async ({ urls, query, include_published_date, chunks_per_source, timeout }) => {
       if (!urls) {
         return errorResult("错误：urls 参数不能为空");
       }
@@ -335,6 +339,7 @@ function createMcpServer(): McpServer {
         const aiParams = {
           urls,
           query,
+          includePublishedDate: include_published_date,
           chunksPerSource: chunks_per_source,
           timeout,
         };
@@ -371,6 +376,13 @@ function createMcpServer(): McpServer {
           .string()
           .optional()
           .describe("自然语言爬取指令，指定应返回哪些类型的页面，如「找到所有 Python SDK 相关页面」"),
+        chunks_per_source: z
+          .number()
+          .int()
+          .min(1)
+          .max(5)
+          .optional()
+          .describe("每个来源返回的相关内容片段数（1-5，需同时提供 instructions；值越大内容越多、开销略高）"),
         max_depth: z
           .number()
           .int()
@@ -423,11 +435,15 @@ function createMcpServer(): McpServer {
       if (!args.url) {
         return errorResult("错误：url 参数不能为空");
       }
+      if (args.chunks_per_source !== undefined && !args.instructions) {
+        return errorResult("错误：chunks_per_source 需要同时提供 instructions");
+      }
 
       try {
         const aiParams = {
           url: args.url,
           instructions: args.instructions,
+          chunksPerSource: args.chunks_per_source,
           maxDepth: args.max_depth,
           maxBreadth: args.max_breadth,
           limit: args.limit,
@@ -564,7 +580,7 @@ function createMcpServer(): McpServer {
       "research_create",
       {
         description:
-          "对给定主题/问题做多来源综合深度研究，适合需要从多个来源收集信息才能回答的任务。耗时约 30-90 秒，创建后用 research_get_status 轮询结果；需要快速答案时优先用 web_search",
+          "对给定主题/问题做多来源综合深度研究，适合需要从多个来源收集信息才能回答的任务。可附带 .txt/.md/.json 附件，可用 output_schema 要求结构化结果。耗时约 30-90 秒，创建后用 research_get_status 轮询结果；需要快速答案时优先用 web_search",
         inputSchema: {
           input: z.string().describe("要研究的主题或问题"),
           model: z
@@ -589,11 +605,43 @@ function createMcpServer(): McpServer {
             .max(20)
             .optional()
             .describe("排除的来源域名"),
+          files: z
+            .array(
+              z.object({
+                name: z.string().describe("文件名，需含扩展名，仅支持 .txt / .md / .json"),
+                data: z.string().describe("文件内容的 base64 编码"),
+                type: z.literal("base64").optional().describe("编码方式，默认 base64"),
+              }),
+            )
+            .max(5)
+            .optional()
+            .describe("附件，最多 5 个；单文件与全部附件合计最多 80000 词；研究任务会读取附件并在报告中引用"),
+          output_schema: z
+            .object({
+              properties: z
+                .record(z.string(), z.unknown())
+                .describe("属性名到属性定义的映射，每个属性需包含 type 与 description"),
+              required: z.array(z.string()).optional().describe("必填属性名列表"),
+            })
+            .optional()
+            .describe("要求研究结果按此 JSON Schema 结构化输出；必须包含 properties，可选 required；设置后 content 返回结构化对象"),
         },
       },
       async (args) => {
         if (!args.input) {
           return errorResult("错误：input 参数不能为空");
+        }
+        if (args.files) {
+          for (const file of args.files) {
+            if (!/\.(txt|md|json)$/i.test(file.name.trim())) {
+              return errorResult(
+                `错误：附件 ${file.name} 类型不支持，仅支持 .txt / .md / .json`,
+              );
+            }
+            if (file.data.trim().length === 0) {
+              return errorResult(`错误：附件 ${file.name} 的内容为空`);
+            }
+          }
         }
 
         try {
@@ -604,6 +652,12 @@ function createMcpServer(): McpServer {
             outputLength: args.output_length,
             includeDomains: args.include_domains,
             excludeDomains: args.exclude_domains,
+            files: args.files?.map((file) => ({
+              name: file.name.trim(),
+              data: file.data,
+              type: file.type ?? "base64",
+            })),
+            outputSchema: args.output_schema as Record<string, unknown> | undefined,
           };
           const result = await keyPool.createResearch(aiParams);
           return {

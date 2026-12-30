@@ -124,6 +124,71 @@ async function main() {
     }
     console.log("[OK] 前置校验生效，未发起 Tavily 请求");
 
+    // 测试 7：Extract / Crawl / Research 已暴露本轮新增参数
+    console.log("[测试 7] Extract/Crawl/Research 新增参数已暴露...");
+    const extractTool = toolsResult.tools.find((tool) => tool.name === "web_extract");
+    const crawlTool = toolsResult.tools.find((tool) => tool.name === "web_crawl");
+    const researchTool = toolsResult.tools.find((tool) => tool.name === "research_create");
+    if (!extractTool || !crawlTool || !researchTool) {
+      throw new Error("未找到 web_extract / web_crawl / research_create 工具");
+    }
+    const toolProps = (tool: typeof extractTool): string[] =>
+      Object.keys(
+        (tool.inputSchema as { properties?: Record<string, unknown> }).properties ?? {},
+      );
+    if (!toolProps(extractTool).includes("include_published_date")) {
+      throw new Error("web_extract 输入 schema 缺少 include_published_date");
+    }
+    if (!toolProps(crawlTool).includes("chunks_per_source")) {
+      throw new Error("web_crawl 输入 schema 缺少 chunks_per_source");
+    }
+    if (
+      !toolProps(researchTool).includes("files") ||
+      !toolProps(researchTool).includes("output_schema")
+    ) {
+      throw new Error("research_create 输入 schema 缺少 files 或 output_schema");
+    }
+    console.log("[OK] 三个工具的新增参数均已暴露");
+
+    // 测试 8：Crawl / Research 新增参数的前置校验（不发起 Tavily 请求）
+    console.log("[测试 8] 新参数前置校验生效...");
+    const crawlInvalid = await client.callTool({
+      name: "web_crawl",
+      arguments: { url: "https://example.com", chunks_per_source: 2 },
+    });
+    const crawlInvalidText = crawlInvalid.content
+      .filter((c) => c.type === "text")
+      .map((c) => (c as { text: string }).text)
+      .join("\n");
+    if (
+      !crawlInvalid.isError ||
+      !crawlInvalidText.includes("chunks_per_source 需要同时提供 instructions")
+    ) {
+      throw new Error(
+        `期望 chunks_per_source 缺 instructions 时直接报错，实际 isError=${String(crawlInvalid.isError)} text=${crawlInvalidText}`,
+      );
+    }
+    const researchInvalid = await client.callTool({
+      name: "research_create",
+      arguments: {
+        input: "test",
+        files: [{ name: "payload.exe", data: "aGVsbG8=" }],
+      },
+    });
+    const researchInvalidText = researchInvalid.content
+      .filter((c) => c.type === "text")
+      .map((c) => (c as { text: string }).text)
+      .join("\n");
+    if (
+      !researchInvalid.isError ||
+      !researchInvalidText.includes("仅支持 .txt / .md / .json")
+    ) {
+      throw new Error(
+        `期望不支持的附件扩展名直接报错，实际 isError=${String(researchInvalid.isError)} text=${researchInvalidText}`,
+      );
+    }
+    console.log("[OK] 前置校验生效，未发起 Tavily 请求");
+
     console.log("[通过] 边界行为测试全部通过");
   } catch (error) {
     console.error("[FAIL]", error);

@@ -4,7 +4,7 @@
 - 项目版本：tavily-cloud-mcp 0.1.0（master @ 879e5a4，源码最后修改 2026-08-02）
 - 依据：Tavily 官方文档站点 docs.tavily.com 的当前版本（含 changelog、各端点 API 参考、限流、请求头与 MCP 文档）
 - 说明：本报告只记录核对结果与待决建议，不是已确认的开发需求；文中“建议”均为供决策的选项。
-- 后续状态（2026-12-30）：已按结论完成官方 `/usage` 迁移、432 轮询恢复、`/usage` 429 退避、手动邮箱，并完成第四节 P1 的三项更新；剩余事项见第四节。当前行为以 README 为准。
+- 后续状态（2026-12-30）：已按结论完成官方 `/usage` 迁移、432 轮询恢复、`/usage` 429 退避、手动邮箱，完成 P1 三项更新与 P2 中已确认的参数补齐（Extract/Crawl/Research）；剩余事项见第四节。当前行为以 README 为准。
 
 ## 一、结论
 
@@ -75,12 +75,12 @@
 
 - 2026-12-30（提交 4360190）：额度查询迁移到官方 `/usage`，移除官网 Token/Cookie 与内部 `/api/account` 依赖；432 停用后的恢复改为定时/手动刷新 `/usage` 探测；每 30 分钟自动刷新；`/usage` 429 按 `Retry-After` 退避；README 补充同账户共享 RPM、一号一 Key 与手动邮箱说明；邮箱改为手动填写并迁移旧 `accountInfo.email`。
 - 2026-12-30（P1）：Search 新增 7 个参数——`include_domains_mode`、`language`、`filter_by_language`、`max_age_hours`、`include_published_date`、`filter_by_published_date` 作为 `web_search` 工具参数（AI 可传），`safe_search` 作为面板参数（环境变量 `TAVILY_SAFE_SEARCH` 兜底）；`/research/{request_id}` 查询带 `include_usage=true`；Tavily 错误响应体 `detail.error` 透出，434 附加中文提示。
+- 2026-12-30（P2 已确认项）：`web_extract` 新增 `include_published_date`；`web_crawl` 暴露 `chunks_per_source`（需配 `instructions`）；`research_create` 新增 `files` 附件（最多 5 个 `.txt`/`.md`/`.json`，base64）与 `output_schema`（工具层暴露）。
 
 ### 剩余事项（按重要程度）
 
 | 优先级 | 事项 | 理由 | 来源 |
 | - | - | - | - |
-| P2 | 暴露 `web_crawl` 的 `chunks_per_source`、Extract 的 `include_published_date`、Research 的 `files`（以及可选的 `output_schema`） | 官方已有的能力缺口，按需补齐 | 本报告三-2 |
 | P2 | 面板展示官方 `/usage` 已返回的分端点用量与单 Key 用量 | 数据已解析进快照但未展示 | 本报告三-4；2026-12-30 复核新增建议，**待确认** |
 | P3 | 接入 Research Streaming（SSE 流式研究） | 改动量较大，当前调用方式非必需 | 本报告三-2、三-5 |
 | P3 | 按需转发 `X-Project-ID` / `X-Session-Id` / `X-Human-Id` | 用量归因与官方 MCP 行为对齐，非功能必需 | 本报告三-5 |
@@ -89,8 +89,8 @@
 ## 五、待用户决定的取舍（2026-12-30 复核）
 
 1. 是否采纳剩余的复核新增建议：面板展示官方 `/usage` 已返回的分端点用量与单 Key 用量？
-2. P2 的 Extract/Crawl/Research 参数缺口是否补齐、按什么顺序？
-3. 已决定并落地：Search 新参数中 6 个按查询传入的参数给 `web_search`（AI），全局过滤策略 `safe_search` 放面板；研究状态查询带 `include_usage=true`；透出 Tavily 错误详情与 434 提示。
+2. 已决定并落地：Search 新参数中 6 个按查询传入的参数给 `web_search`（AI），全局过滤策略 `safe_search` 放面板；研究状态查询带 `include_usage=true`；透出 Tavily 错误详情与 434 提示。
+3. 已决定并落地：P2 中已确认的参数缺口已补齐（Extract `include_published_date`、Crawl `chunks_per_source`、Research `files` 与 `output_schema`）；面板展示分端点用量未确认、未实施。
 4. 已决定并落地（4360190）：额度查询迁移到官方 `/usage`、去掉 Cookie/Token、432 改为 `/usage` 探测恢复、邮箱改为手动填写并迁移旧值、README 写明一号一 Key 与同账户共享 RPM。
 
 ## 六、来源

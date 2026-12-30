@@ -51,6 +51,8 @@ export interface TavilyExtractParams {
   extractDepth?: "basic" | "advanced";
   includeImages?: boolean;
   includeFavicon?: boolean;
+  /** 每条结果返回 published_date（beta） */
+  includePublishedDate?: boolean;
   format?: "markdown" | "text";
   timeout?: number;
   includeUsage?: boolean;
@@ -99,6 +101,15 @@ export interface TavilyResearchParams {
   includeDomains?: string[];
   excludeDomains?: string[];
   outputLength?: "short" | "standard" | "long";
+  /** 附件列表（最多 5 个 .txt/.md/.json 文件，data 为 base64 编码内容） */
+  files?: TavilyResearchFile[];
+}
+
+/** 研究任务附件：文件名 + base64 内容 */
+export interface TavilyResearchFile {
+  name: string;
+  data: string;
+  type?: "base64";
 }
 
 export interface TavilyImage {
@@ -134,6 +145,8 @@ export interface TavilyExtractItem {
   raw_content: string;
   images?: string[];
   favicon?: string;
+  /** 仅 include_published_date 开启时返回；无法识别时为 null */
+  published_date?: string | null;
 }
 
 export interface TavilyExtractResponse {
@@ -432,6 +445,7 @@ export class TavilyClient {
         extract_depth: params.extractDepth ?? "basic",
         include_images: params.includeImages,
         include_favicon: params.includeFavicon,
+        include_published_date: params.includePublishedDate,
         format: params.format ?? "markdown",
         timeout: params.timeout,
         include_usage: params.includeUsage,
@@ -503,6 +517,7 @@ export class TavilyClient {
         include_domains: params.includeDomains,
         exclude_domains: params.excludeDomains,
         output_length: params.outputLength,
+        files: params.files,
       },
     })) as TavilyResearchCreatedResponse;
   }

@@ -532,6 +532,97 @@ async function main(): Promise<void> {
   );
   console.log("[OK] 错误详情与 434 提示通过");
 
+  console.log("[测试 13] Extract include_published_date 透传...");
+  await withFetchStub(
+    (request) => {
+      if (request.url.endsWith("/extract")) {
+        return jsonResponse({ results: [], failed_results: [] });
+      }
+      throw new Error(`未预期的请求：${request.method} ${request.url}`);
+    },
+    async (requests) => {
+      const pool = new TavilyKeyPool([KEY_A]);
+      await pool.extract({ urls: ["https://example.com"], includePublishedDate: true });
+      const body = JSON.parse(requests[0]!.body!) as Record<string, unknown>;
+      assert(
+        body.include_published_date === true,
+        `include_published_date 应透传为 true，实际=${JSON.stringify(body.include_published_date)}`,
+      );
+      assert(body.include_usage === true, "include_usage 应保持为 true");
+    },
+  );
+  console.log("[OK] Extract include_published_date 通过");
+
+  console.log("[测试 14] Crawl chunks_per_source 透传...");
+  await withFetchStub(
+    (request) => {
+      if (request.url.endsWith("/crawl")) {
+        return jsonResponse({ base_url: "https://example.com", results: [] });
+      }
+      throw new Error(`未预期的请求：${request.method} ${request.url}`);
+    },
+    async (requests) => {
+      const pool = new TavilyKeyPool([KEY_A]);
+      await pool.crawl({
+        url: "https://example.com",
+        instructions: "find docs",
+        chunksPerSource: 3,
+      });
+      const body = JSON.parse(requests[0]!.body!) as Record<string, unknown>;
+      assert(
+        body.chunks_per_source === 3,
+        `chunks_per_source 应透传为 3，实际=${JSON.stringify(body.chunks_per_source)}`,
+      );
+    },
+  );
+  console.log("[OK] Crawl chunks_per_source 通过");
+
+  console.log("[测试 15] Research files 与 output_schema 透传...");
+  await withFetchStub(
+    (request) => {
+      if (request.url.endsWith("/research")) {
+        return jsonResponse(
+          {
+            request_id: "req-456",
+            created_at: "2026-12-30T00:00:00Z",
+            status: "pending",
+            input: "analyze",
+            model: "mini",
+          },
+          201,
+        );
+      }
+      throw new Error(`未预期的请求：${request.method} ${request.url}`);
+    },
+    async (requests) => {
+      const pool = new TavilyKeyPool([KEY_A]);
+      await pool.createResearch({
+        input: "analyze",
+        files: [{ name: "notes.md", data: "aGVsbG8=", type: "base64" }],
+        outputSchema: {
+          properties: { company: { type: "string", description: "name" } },
+          required: ["company"],
+        },
+      });
+      const body = JSON.parse(requests[0]!.body!) as {
+        files?: Array<{ name?: string; data?: string; type?: string }>;
+        output_schema?: { properties?: Record<string, unknown>; required?: string[] };
+      };
+      assert(
+        body.files?.[0]?.name === "notes.md" &&
+          body.files[0].data === "aGVsbG8=" &&
+          body.files[0].type === "base64",
+        `files 应透传，实际=${JSON.stringify(body.files)}`,
+      );
+      assert(
+        body.output_schema?.properties?.company !== undefined &&
+          body.output_schema.required?.[0] === "company",
+        `output_schema 应透传，实际=${JSON.stringify(body.output_schema)}`,
+      );
+    },
+  );
+  console.log("[OK] Research files 与 output_schema 通过");
+
   console.log("[通过] 密钥池禁用模型与官方 /usage 测试全部通过");
 }
 
