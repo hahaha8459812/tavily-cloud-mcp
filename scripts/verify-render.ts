@@ -167,21 +167,20 @@ async function main() {
       const delBtnExists = await page.$(".key-card-header .ant-btn-dangerous") !== null;
       console.log(`[OK] 密钥卡删除按钮存在: ${delBtnExists}`);
       const editBtnExists = await page.$(".key-card-header .anticon-edit") !== null;
-      console.log(`[OK] 密钥卡编辑/配置 Token 按钮存在: ${editBtnExists}`);
+      console.log(`[OK] 密钥卡编辑邮箱按钮存在: ${editBtnExists}`);
       const cardText = await page.evaluate(() => {
         const card = document.querySelector(".key-card");
         return card ? card.textContent.replace(/\s+/g, " ").trim() : null;
       });
-      const hasEmail = cardText?.includes("@") ?? false;
       const hasNoToken = cardText?.includes("未配置 Token") ?? false;
-      console.log(`[OK] 卡片含邮箱: ${hasEmail} | 含未配置Token提示: ${hasNoToken}`);
+      console.log(`[${!hasNoToken ? "OK" : "FAIL"}] 卡片不含未配置 Token 提示: ${hasNoToken}`);
       console.log(`[OK] KeyCard 文案: ${cardText}`);
     }
-    // 打开添加密钥 Modal 验证 Token 输入框存在
+    // 打开添加密钥 Modal，确认已无 Token 输入框
     await page.click(".key-add-btn");
     await new Promise((r) => setTimeout(r, 800));
     const tokenInputExists = await page.$('#accountToken') !== null;
-    console.log(`[OK] 添加 Modal Token 输入框存在: ${tokenInputExists}`);
+    console.log(`[${!tokenInputExists ? "OK" : "FAIL"}] 添加 Modal 已无 Token 输入框: ${!tokenInputExists}`);
     await page.keyboard.press("Escape");
     await new Promise((r) => setTimeout(r, 500));
     await page.screenshot({ path: `${SHOT_DIR}\\dashboard-keys-final.png` });

@@ -5,7 +5,7 @@ import puppeteer from "puppeteer-core";
  * 1. 登录
  * 2. 进入概览页
  * 3. 验证密钥卡片健康徽标渲染（正常态）
- * 4. 验证新增的 disabledNote/quotaResetAt 字段被前端消费（无渲染异常）
+ * 4. 验证 disabledNote 字段被前端消费（无渲染异常）
  * 5. 截图
  */
 const CHROME_PATH = "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";

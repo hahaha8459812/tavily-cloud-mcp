@@ -148,8 +148,8 @@ async function main() {
         throw new Error("get_key_usage 缺少 keyCount");
       }
       console.log(`[OK] 密钥数: ${result.keyCount}`);
-      for (const key of result.keys as Array<{ apiKeyMasked: string; health: string; email?: string | null; keyUsage?: number | null }>) {
-        console.log(`      脱敏: ${key.apiKeyMasked} | 状态: ${key.health} | 邮箱: ${key.email ?? "—"} | 已用: ${key.keyUsage ?? "—"}`);
+    for (const key of result.keys as Array<{ apiKeyMasked: string; health: string; keyUsage?: number | null; planLimit?: number | null }>) {
+      console.log(`      脱敏: ${key.apiKeyMasked} | 状态: ${key.health} | 已用: ${key.keyUsage ?? "—"} | 套餐上限: ${key.planLimit ?? "—"}`);
       }
     }
 

@@ -1,8 +1,7 @@
 import {
   TavilyClient,
   TavilyClientError,
-  getAccountUsageByToken,
-  type TavilyAccountInfo,
+  normalizeUsageSnapshot,
   type TavilyExtractParams,
   type TavilyExtractResponse,
   type TavilyCrawlParams,
@@ -14,6 +13,7 @@ import {
   type TavilyResearchStatusResponse,
   type TavilySearchParams,
   type TavilySearchResponse,
+  type TavilyUsageSnapshot,
 } from "./tavily.js";
 import { createHash } from "node:crypto";
 import type { ApiKeyEntry } from "./configStore.js";
@@ -24,19 +24,19 @@ export type DisableReason = "rate_limited" | "quota_exhausted" | "disabled";
 /** 密钥的停用状态；null 表示健康可用 */
 export interface KeyDisableState {
   reason: DisableReason;
-  /** 自动恢复时间戳（毫秒）；disabled（永久停用）为 null，仅可手动重新启用 */
+  /** 自动恢复时间戳（毫秒）；为 null 表示不会按时间放行（永久停用需手动重新启用，额度耗尽需 /usage 确认恢复） */
   until: number | null;
-  /** 面板展示说明（如"预计 2026-09-01 重置"） */
+  /** 面板展示说明（如"额度耗尽，等待官方 /usage 显示额度恢复后自动重新启用"） */
   note?: string;
 }
 
 /** 密钥健康状态（面板展示语义） */
 export type KeyHealth = "healthy" | DisableReason;
 
-/** 无 accountToken（或缓存缺失）的 key 在 432 额度耗尽时的兜底冷却：12 小时后自动试探一次 */
-const QUOTA_PROBE_INTERVAL_MS = 12 * 60 * 60 * 1000;
 /** 429 限流未返回 retry-after 响应头时的兜底停用时长 */
 const RATE_LIMIT_FALLBACK_MS = 60_000;
+/** 官方 /usage 返回 429 且无 Retry-After 响应头时的兜底退避时长 */
+const USAGE_RATE_LIMIT_FALLBACK_MS = 60_000;
 /** refreshUsage 节流窗口：get_key_usage 等非强制刷新在此窗口内复用最近结果，减少官网请求 */
 const USAGE_REFRESH_THROTTLE_MS = 5 * 60 * 1000;
 /** 密钥指纹长度（sha256 前 N 位 hex），用于面板安全引用 */
@@ -49,30 +49,20 @@ const KEY_MASK_SUFFIX_LENGTH = 4;
 interface PooledKey {
   apiKey: string;
   client: TavilyClient;
+  /** 手动填写的邮箱/备注，仅用于面板区分账号；null 表示未填写 */
+  email: string | null;
   /** 停用状态；null 表示健康 */
   disableState: KeyDisableState | null;
-  /** 官网 appSession token（可选），用于实时额度查询；未配置则无额度展示 */
-  accountToken: string | null;
-  /** 最近一次官网账户额度查询结果（可能为 null 表示未知） */
-  lastAccountInfo: TavilyAccountInfo | null;
+  /** 最近一次官方 /usage 查询快照；null 表示尚未成功查询 */
+  usage: TavilyUsageSnapshot | null;
+  /** /usage 429 后的退避截止时间戳（毫秒）；0 表示未退避。仅内存，不持久化 */
+  usageBackoffUntil: number;
 }
 
-/** 将持久化的可选套餐缓存规范化为实时查询结构（缺失字段补默认值） */
-function normalizeAccountInfo(raw: ApiKeyEntry["accountInfo"] | null): TavilyAccountInfo | null {
-  if (!raw) {
-    return null;
-  }
-  return {
-    email: raw.email ?? "",
-    usage: raw.usage ?? 0,
-    limit: raw.limit ?? 0,
-    planName: raw.planName ?? "unknown",
-    lastReset: raw.lastReset ?? null,
-    resetCycle: raw.resetCycle ?? null,
-    paygo: raw.paygo === true,
-    paygoUsage: raw.paygoUsage ?? 0,
-    paygoLimit: raw.paygoLimit ?? null,
-  };
+/** 规范化手动邮箱/备注：去首尾空白，空值视为未填写 */
+function normalizeEmail(email: string | null | undefined): string | null {
+  const trimmed = email?.trim() ?? "";
+  return trimmed.length > 0 ? trimmed : null;
 }
 
 /**
@@ -80,11 +70,11 @@ function normalizeAccountInfo(raw: ApiKeyEntry["accountInfo"] | null): TavilyAcc
  * - 按 round-robin 顺序选择健康密钥
  * - 错误触发停用（统一模型）：
  *   - 429 限流 → 按 retry-after 倒计时短期停用（无响应头兜底 60 秒）
- *   - 432 套餐额度耗尽 → 有套餐缓存时禁用到下次重置，否则兜底 12 小时后试探一次
+ *   - 432 套餐额度耗尽 → 停用；由定时/手动刷新官方 /usage 探测到额度恢复后自动启用
  *   - 433 PayGo 超限 / 401 密钥无效 → 永久停用（仅手动重新启用）
- *   - 额度恢复（refreshUsage 探测到 usage < limit 或 paygo 恢复）自动解除停用
- * - 停用状态与套餐缓存持久化到 config.json，容器重启后恢复
- * - refreshUsage 按 accountToken 去重：同一账户多个 key 只请求官网一次
+ *   - 额度恢复（refreshUsage 探测到官方 /usage 中额度可用）自动解除停用
+ * - 停用状态与最近一次官方 /usage 快照持久化到 config.json，容器重启后恢复
+ * - refreshUsage 按 Key 调用官方 /usage（按“一号一 Key”设计，不做账户去重）
  */
 export class TavilyKeyPool {
   private keys: PooledKey[];
@@ -93,7 +83,7 @@ export class TavilyKeyPool {
   private refreshInFlight: Promise<void> | null = null;
   /** 最近一次成功刷新完成时间（节流用） */
   private lastRefreshAt = 0;
-  /** 状态变化后的持久化回调（由 index.ts 接 line 到 persistKeys） */
+  /** 状态变化后的持久化回调（由 index.ts 接到 persistKeys） */
   private onPersist: (() => void) | null = null;
   /** 调用记录内存缓冲（可选注入；由 index.ts 提供，供面板"调用记录"页展示） */
   private callLog: import("./callLog.js").CallLog | null = null;
@@ -107,10 +97,10 @@ export class TavilyKeyPool {
     this.keys = [];
     for (const entry of apiKeyEntries) {
       const apiKey = typeof entry === "string" ? entry : entry.key;
-      const accountToken = typeof entry === "string" ? null : (entry.accountToken ?? null);
+      const email = typeof entry === "string" ? null : normalizeEmail(entry.email);
       const disableState = typeof entry === "string" ? null : (entry.disableState ?? null);
-      const accountInfo = typeof entry === "string" ? null : (entry.accountInfo ?? null);
-      this.addKey(apiKey, accountToken, disableState, accountInfo);
+      const usage = typeof entry === "string" ? null : normalizeUsageSnapshot(entry.usage);
+      this.addKey(apiKey, disableState, usage, email);
     }
   }
 
@@ -119,7 +109,7 @@ export class TavilyKeyPool {
     return this.keys.length;
   }
 
-  /** 注册持久化回调：状态变化（停用/恢复/套餐缓存更新）时触发，用于落盘 config.json */
+  /** 注册持久化回调：状态变化（停用/恢复/用量快照更新）时触发，用于落盘 config.json */
   setPersistCallback(callback: () => void): void {
     this.onPersist = callback;
   }
@@ -131,14 +121,14 @@ export class TavilyKeyPool {
 
   /**
    * 新增一个密钥到池中。
-   * 支持传入持久化的停用状态与套餐缓存（用于重启恢复）；accountToken 可选。
+   * 支持传入持久化的停用状态与官方 /usage 快照（用于重启恢复）。
    * 返回是否成功（重复或格式不合法不添加）。
    */
   addKey(
     apiKey: string,
-    accountToken: string | null = null,
     disableState: KeyDisableState | null = null,
-    accountInfo: ApiKeyEntry["accountInfo"] | null = null,
+    usage: TavilyUsageSnapshot | null = null,
+    email: string | null = null,
   ): boolean {
     const trimmed = apiKey.trim();
     // Tavily API Key 以 tvly- 开头；格式校验失败时面板会收到明确错误
@@ -153,9 +143,10 @@ export class TavilyKeyPool {
     this.keys.push({
       apiKey: trimmed,
       client: new TavilyClient(trimmed),
+      email: normalizeEmail(email),
       disableState: restoredState,
-      accountToken: accountToken && accountToken.trim().length > 0 ? accountToken.trim() : null,
-      lastAccountInfo: normalizeAccountInfo(accountInfo),
+      usage,
+      usageBackoffUntil: 0,
     });
     return true;
   }
@@ -165,29 +156,28 @@ export class TavilyKeyPool {
     return state !== null && state.until !== null && Date.now() >= state.until;
   }
 
-  /** 获取全部密钥条目（含 accountToken/停用状态/套餐缓存，供持久化到 config.json，注意敏感） */
+  /** 获取全部密钥条目（含停用状态与官方 /usage 快照，供持久化到 config.json，注意敏感） */
   getRawKeyEntries(): Array<{
     key: string;
-    accountToken: string | null;
+    email: string | null;
     disableState: KeyDisableState | null;
-    accountInfo: TavilyAccountInfo | null;
+    usage: TavilyUsageSnapshot | null;
   }> {
     return this.keys.map((key) => ({
       key: key.apiKey,
-      accountToken: key.accountToken,
+      email: key.email,
       disableState: key.disableState,
-      accountInfo: key.lastAccountInfo,
+      usage: key.usage,
     }));
   }
 
-  /** 更新指定密钥的 accountToken（null 表示清除），返回是否成功 */
-  updateKeyToken(keyId: string, accountToken: string | null): boolean {
+  /** 设置或清除指定密钥的手动邮箱/备注（空值表示清除），返回是否成功 */
+  updateKeyEmail(keyId: string, email: string | null): boolean {
     const key = this.keys.find((item) => this.keyId(item.apiKey) === keyId);
     if (!key) {
       return false;
     }
-    key.accountToken = accountToken && accountToken.trim().length > 0 ? accountToken.trim() : null;
-    key.lastAccountInfo = null; // token 变化后旧额度数据失效，待下次刷新
+    key.email = normalizeEmail(email);
     return true;
   }
 
@@ -246,29 +236,18 @@ export class TavilyKeyPool {
     console.warn(`密钥 ${this.maskKey(key.apiKey)} 触发限流(429)，停用 ${seconds} 秒`);
   }
 
-  /** 432 套餐额度耗尽：有套餐缓存时精算下次重置时间，否则兜底冷却后自动试探 */
+  /**
+   * 432 套餐额度耗尽：停用并等待额度恢复。
+   * 不再计算重置时间，由 refreshUsage 查询官方 /usage 发现额度可用后自动重新启用。
+   * until 为 null 表示不会按时间自动放行（必须经由 /usage 确认恢复）。
+   */
   private disableForQuotaExhausted(key: PooledKey): void {
-    const resetAtMs = this.computeNextResetMs(key.lastAccountInfo);
-    if (resetAtMs !== null) {
-      const dateText = formatTime(resetAtMs);
-      this.setKeyDisabled(key, {
-        reason: "quota_exhausted",
-        until: resetAtMs,
-        note: `套餐额度耗尽，预计 ${dateText} 重置`,
-      });
-      console.warn(`密钥 ${this.maskKey(key.apiKey)} 套餐额度耗尽(432)，预计 ${dateText} 重置`);
-      return;
-    }
-    // 无套餐缓存（未配置 token 或尚未刷新到）：冷却一个周期后自动试探一次
-    const until = Date.now() + QUOTA_PROBE_INTERVAL_MS;
     this.setKeyDisabled(key, {
       reason: "quota_exhausted",
-      until,
-      note: "套餐额度耗尽，12 小时后自动探测恢复",
+      until: null,
+      note: "额度耗尽，等待官方 /usage 显示额度恢复后自动重新启用",
     });
-    console.warn(
-      `密钥 ${this.maskKey(key.apiKey)} 套餐额度耗尽(432)，无套餐缓存，12 小时后自动探测`,
-    );
+    console.warn(`密钥 ${this.maskKey(key.apiKey)} 套餐额度耗尽(432)，已停用并等待官方用量恢复`);
   }
 
   /** 433 PayGo 超限 / 401 密钥无效：永久停用，仅手动重新启用 */
@@ -280,23 +259,6 @@ export class TavilyKeyPool {
       note,
     });
     console.warn(`密钥 ${this.maskKey(key.apiKey)} ${statusCode === 433 ? "PayGo 超限(433)" : "鉴权失败(401)"}，永久停用`);
-  }
-
-  /** 根据套餐缓存精算下次额度重置时间；缓存缺失或无法推算时返回 null */
-  private computeNextResetMs(info: TavilyAccountInfo | null): number | null {
-    if (!info?.lastReset || !info.resetCycle) {
-      return null;
-    }
-    const lastResetMs = parseIsoUtcMs(info.lastReset);
-    if (lastResetMs === null) {
-      return null;
-    }
-    const nextMs = addCycle(lastResetMs, info.resetCycle);
-    if (nextMs === null) {
-      return null;
-    }
-    // 兜底：推算结果若早于当前时间（缓存过期），退回冷却试探
-    return nextMs > Date.now() ? nextMs : null;
   }
 
   /** 判断错误是否可转移（触发停用后切换到下一个密钥） */
@@ -468,12 +430,11 @@ export class TavilyKeyPool {
   }
 
   /**
-   * 刷新所有配置了 accountToken 的密钥额度状态（节流：force 为 false 且最近刷新过则复用结果）。
-   * - 按 accountToken 去重：同一账户多个 key 只请求官网一次，结果共享
-   * - 每次调用捕获 Set-Cookie 中的新 appSession 并回写内存，由调用方负责持久化
-   * - 额度恢复检测：quota_exhausted/disabled 的 key 探测到 usage < limit（或 paygo 恢复）自动解除
-   * - 无 token 的密钥跳过（额度数据保持未知）
-   * 并发调用会合并为一次刷新，避免重复请求官网接口。
+   * 刷新所有密钥的官方 /usage 用量（节流：force 为 false 且最近刷新过则复用结果）。
+   * - 每把 Key 各查一次官方 /usage（按“一号一 Key”设计，不做账户去重）
+   * - 432 停用的密钥在检测到额度恢复后自动重新启用
+   * - 已停用的密钥也会查询，用于探测额度是否恢复
+   * 并发调用会合并为一次刷新，避免重复请求官方接口。
    */
   async refreshUsage(force = false): Promise<void> {
     if (this.refreshInFlight) {
@@ -489,62 +450,77 @@ export class TavilyKeyPool {
   }
 
   private async doRefreshUsage(): Promise<void> {
-    // 按 accountToken 去重：同一 token（同一账户）只请求一次官网
-    const tokenToKeys = new Map<string, PooledKey[]>();
-    for (const key of this.keys) {
-      if (!key.accountToken) {
-        continue;
-      }
-      const list = tokenToKeys.get(key.accountToken) ?? [];
-      list.push(key);
-      tokenToKeys.set(key.accountToken, list);
-    }
-
     // 至少一次查询成功才更新节流时间：全部失败时不冻结刷新窗口，避免额度长期停留在失败前状态
     let anySucceeded = false;
     await Promise.all(
-      Array.from(tokenToKeys.entries()).map(async ([token, tokenKeys]) => {
+      this.keys.map(async (key) => {
+        // /usage 429 退避冷却中：自动与手动（force）刷新都跳过，避免继续触发官方限流
+        if (Date.now() < key.usageBackoffUntil) {
+          return;
+        }
         try {
-          const { account, newToken } = await getAccountUsageByToken(token);
+          const usage = await key.client.getUsage();
           anySucceeded = true;
-          for (const key of tokenKeys) {
-            key.lastAccountInfo = account;
-            // token 续期：同一账户各 key 共用一个新 token
-            if (newToken && newToken !== key.accountToken) {
-              key.accountToken = newToken;
-            }
-            // 额度恢复检测：仅套餐额度耗尽（quota_exhausted）在探测到额度恢复后自动解除；
-            // 限流是短时 RPM 问题与额度无关；401/433 永久停用需面板手动重新启用（密钥无效/超限不会自愈）
-            if (
-              key.disableState !== null &&
-              key.disableState.reason === "quota_exhausted" &&
-              this.hasQuotaRecovered(account)
-            ) {
-              console.warn(`密钥 ${this.maskKey(key.apiKey)} 额度已恢复，自动重新启用`);
-              this.resetKeyHealth(key);
-            }
+          key.usage = usage;
+          key.usageBackoffUntil = 0;
+          // 额度恢复检测：仅额度耗尽（quota_exhausted）在探测到额度恢复后自动解除；
+          // 限流是短时 RPM 问题与额度无关；401/433 永久停用需面板手动重新启用（密钥无效/超限不会自愈）
+          if (
+            key.disableState !== null &&
+            key.disableState.reason === "quota_exhausted" &&
+            this.hasQuotaRecovered(usage)
+          ) {
+            console.warn(`密钥 ${this.maskKey(key.apiKey)} 额度已恢复，自动重新启用`);
+            this.resetKeyHealth(key);
           }
         } catch (error) {
-          console.warn(
-            `密钥 ${this.maskKey(tokenKeys[0]!.apiKey)} 官网额度查询失败：`,
-            error instanceof Error ? error.message : error,
-          );
+          // /usage 返回 401 说明 Key 已无效：与业务请求一致，永久停用
+          if (error instanceof TavilyClientError && error.statusCode === 401) {
+            this.disablePermanently(key, 401);
+            console.warn(
+              `密钥 ${this.maskKey(key.apiKey)} 官方用量查询失败：`,
+              error instanceof Error ? error.message : error,
+            );
+          } else if (error instanceof TavilyClientError && error.statusCode === 429) {
+            // 官方 /usage 有独立限流（10 次/10 分钟）：按 Retry-After 退避，缺省 60 秒
+            const backoffMs = Math.max(
+              error.retryAfterMs ?? USAGE_RATE_LIMIT_FALLBACK_MS,
+              1000,
+            );
+            key.usageBackoffUntil = Date.now() + backoffMs;
+            console.warn(
+              `密钥 ${this.maskKey(key.apiKey)} 官方 /usage 触发限流(429)，退避 ${Math.ceil(backoffMs / 1000)} 秒`,
+            );
+          } else {
+            console.warn(
+              `密钥 ${this.maskKey(key.apiKey)} 官方用量查询失败：`,
+              error instanceof Error ? error.message : error,
+            );
+          }
         }
       }),
     );
     if (anySucceeded) {
       this.lastRefreshAt = Date.now();
     }
-    // 套餐缓存更新后落盘，重启后无需立即请求官网即可精算重置时间
+    // 用量快照更新后落盘，重启后首屏可展示上次结果
     this.requestPersist();
   }
 
-  /** 判断官网账户数据是否已恢复额度（套餐有剩余 或 PayGo 有剩余） */
-  private hasQuotaRecovered(account: TavilyAccountInfo): boolean {
-    if (account.limit > 0 && account.usage < account.limit) {
-      return true;
-    }
-    return account.paygo && account.paygoLimit !== null && account.paygoUsage < account.paygoLimit;
+  /**
+   * 判断官方 /usage 数据是否显示额度可用。
+   * 任一已生效的限额仍被用满（Key 级 / 套餐 / PayGo）都视为未恢复；
+   * 限额为 null 或 <= 0 按“不限制”处理。
+   */
+  private hasQuotaRecovered(usage: TavilyUsageSnapshot): boolean {
+    const { key, account } = usage;
+    const keyHasRoom = key.limit === null || key.limit <= 0 || key.usage < key.limit;
+    const planHasRoom = account.planLimit <= 0 || account.planUsage < account.planLimit;
+    const paygoHasRoom =
+      account.paygoLimit === null ||
+      account.paygoLimit <= 0 ||
+      account.paygoUsage < account.paygoLimit;
+    return keyHasRoom && planHasRoom && paygoHasRoom;
   }
 
   /** 手动重新启用密钥（面板操作），返回是否成功 */
@@ -558,60 +534,65 @@ export class TavilyKeyPool {
   }
 
   /**
-   * 获取密钥池额度概览（脱敏）。
+   * 获取密钥池额度概览（脱敏，数据来自官方 /usage）。
    * - keys：逐密钥使用情况，id 为密钥指纹用于安全删除。
-   *   有 accountToken 的密钥返回实时额度；无 token 的密钥额度字段为 null（前端渲染灰色条）。
-   * - accounts：账户级额度列表，按 (plan, usage, limit) 签名去重，仅统计已查到额度的密钥。
+   *   额度字段来自该 Key 最近一次官方 /usage 快照；尚未成功查询过时为 null。
+   * - accounts：按密钥维度返回各自的账户套餐额度。按“一号一 Key”设计，不做同账户去重
+   *   （数值完全相同的两个账户也会各占一条）。
    */
   getUsageOverview(): {
     accounts: Array<{ planName: string; planUsage: number; planLimit: number }>;
     keys: Array<{
       id: string;
       apiKeyMasked: string;
-      hasAccountToken: boolean;
       email: string | null;
       keyUsage: number | null;
+      keyLimit: number | null;
       keyRemaining: number | null;
       planUsage: number | null;
       planLimit: number | null;
       health: KeyHealth;
       disabledNote: string | null;
       disabledUntil: number | null;
-      quotaResetAt: number | null;
+      /** /usage 429 退避截止时间；未在退避则为 null（仅内存状态） */
+      usageCooldownUntil: number | null;
     }>;
   } {
-    const accountMap = new Map<string, { planName: string; planUsage: number; planLimit: number }>();
+    const accounts: Array<{ planName: string; planUsage: number; planLimit: number }> = [];
     const keys = this.keys.map((key) => {
-      const info = key.lastAccountInfo;
-      const hasToken = key.accountToken !== null;
-      if (info) {
-        const signature = `${info.planName}|${info.usage}|${info.limit}`;
-        accountMap.set(signature, {
-          planName: info.planName,
-          planUsage: info.usage,
-          planLimit: info.limit,
+      const snapshot = key.usage;
+      const account = snapshot?.account ?? null;
+      if (snapshot && account) {
+        accounts.push({
+          planName: account.planName,
+          planUsage: account.planUsage,
+          planLimit: account.planLimit,
         });
       }
       // 展示层归一：停用状态已过期时（isUsable 已放行）按健康展示，避免面板状态滞后
       const displayState = this.isStateExpired(key.disableState) ? null : key.disableState;
-      // limit <= 0 视为无限额度（无上限），剩余显示 null
-      const remaining = info && info.limit > 0 ? Math.max(info.limit - info.usage, 0) : null;
+      // 账户剩余：套餐上限 <= 0 视为无限/未知，剩余显示 null
+      const remaining =
+        account && account.planLimit > 0
+          ? Math.max(account.planLimit - account.planUsage, 0)
+          : null;
       return {
         id: this.keyId(key.apiKey),
         apiKeyMasked: this.maskKey(key.apiKey),
-        hasAccountToken: hasToken,
-        email: info?.email ?? null,
-        keyUsage: info ? info.usage : null,
+        email: key.email,
+        keyUsage: snapshot ? snapshot.key.usage : null,
+        keyLimit: snapshot ? snapshot.key.limit : null,
         keyRemaining: remaining,
-        planUsage: info ? info.usage : null,
-        planLimit: info ? info.limit : null,
+        planUsage: account ? account.planUsage : null,
+        planLimit: account ? account.planLimit : null,
         health: (displayState?.reason ?? "healthy") as KeyHealth,
         disabledNote: displayState?.note ?? null,
         disabledUntil: displayState?.until ?? null,
-        quotaResetAt: this.computeNextResetMs(info),
+        usageCooldownUntil:
+          key.usageBackoffUntil > Date.now() ? key.usageBackoffUntil : null,
       };
     });
-    return { accounts: Array.from(accountMap.values()), keys };
+    return { accounts, keys };
   }
 
   /** 按密钥指纹删除密钥，返回是否成功 */
@@ -635,49 +616,6 @@ export class TavilyKeyPool {
     const suffix = apiKey.slice(-KEY_MASK_SUFFIX_LENGTH);
     return `${prefix}****${suffix}`;
   }
-}
-
-/**
- * 在基准时间基础上增加一个重置周期，返回毫秒时间戳。
- * 支持 daily/weekly/monthly；未知周期返回 null。
- */
-export function addCycle(baseMs: number, resetCycle: string): number | null {
-  const base = new Date(baseMs);
-  switch (resetCycle) {
-    case "daily":
-      return baseMs + 24 * 60 * 60 * 1000;
-    case "weekly":
-      return baseMs + 7 * 24 * 60 * 60 * 1000;
-    case "monthly": {
-      // 按月加一：setMonth 自动处理 31/28/29 号边界（如 1/31 + 1 月 → 3/3）
-      const next = new Date(base);
-      next.setMonth(next.getMonth() + 1);
-      return next.getTime();
-    }
-    default:
-      return null;
-  }
-}
-
-/** 毫秒时间戳格式化为本地时间字符串（用于面板展示） */
-export function formatTime(ms: number): string {
-  const date = new Date(ms);
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
-}
-
-/**
- * 将官网返回的 ISO 时间字符串解析为 UTC 毫秒时间戳。
- * Tavily 的 last_reset 无时区标识（如 "2026-08-01T05:34:43.929000"），
- * 直接 Date.parse 会按服务器本地时区解析导致时区漂移；此处显式按 UTC 解析
- * （无时区标识时补 Z），保证不同时区部署下推算的重置时间一致。
- * 解析失败返回 null。
- */
-export function parseIsoUtcMs(iso: string): number | null {
-  const hasTimezone = /(Z|[+-]\d{2}:?\d{2})$/.test(iso);
-  const normalized = hasTimezone ? iso : `${iso}Z`;
-  const ms = Date.parse(normalized);
-  return Number.isFinite(ms) ? ms : null;
 }
 
 /**

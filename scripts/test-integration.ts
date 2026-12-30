@@ -66,11 +66,11 @@ async function main() {
       keys: Array<{
         apiKeyMasked: string;
         health: string;
-        keyUsage: number;
+        keyUsage: number | null;
         keyLimit: number | null;
         keyRemaining: number | null;
-        planUsage: number;
-        planLimit: number;
+        planUsage: number | null;
+        planLimit: number | null;
       }>;
     };
     console.log(`[OK] 密钥池共 ${usagePayload.keyCount} 个密钥，额度概览：`);

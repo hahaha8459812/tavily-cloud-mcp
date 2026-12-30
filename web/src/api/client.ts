@@ -132,16 +132,16 @@ export interface LoginResponse {
 export interface KeyUsageItem {
   id: string;
   apiKeyMasked: string;
-  hasAccountToken: boolean;
   email: string | null;
   keyUsage: number | null;
+  keyLimit: number | null;
   keyRemaining: number | null;
   planUsage: number | null;
   planLimit: number | null;
   health: 'healthy' | 'rate_limited' | 'quota_exhausted' | 'disabled';
   disabledNote: string | null;
   disabledUntil: number | null;
-  quotaResetAt: number | null;
+  usageCooldownUntil: number | null;
 }
 
 /** 账户级额度（按 Tavily 账户签名去重，同一账户多 key 只统计一次） */
@@ -191,15 +191,15 @@ export const api = {
     request<LoginResponse>("/login", { method: "POST", body: { password } }),
   status: (refresh = false) =>
     request<StatusResponse>(`/status${refresh ? "?refresh=1" : ""}`),
-  addKey: (apiKey: string, accountToken?: string) =>
+  addKey: (apiKey: string, email?: string) =>
     request<{ ok: boolean; keyCount: number }>("/keys", {
       method: "POST",
-      body: { apiKey, accountToken },
+      body: { apiKey, email },
     }),
-  updateKeyToken: (keyId: string, accountToken: string) =>
-    request<{ ok: boolean }>("/keys/token", {
+  updateKeyEmail: (keyId: string, email: string) =>
+    request<{ ok: boolean }>("/keys/email", {
       method: "PUT",
-      body: { id: keyId, accountToken },
+      body: { id: keyId, email },
     }),
   removeKey: (keyId: string) =>
     request<{ ok: boolean; keyCount: number }>(`/keys?id=${encodeURIComponent(keyId)}`, {
@@ -211,7 +211,12 @@ export const api = {
       body: { id: keyId },
     }),
   refreshUsage: () =>
-    request<{ ok: boolean; keys: KeyUsageItem[]; accounts: AccountUsageItem[] }>("/refresh-usage", {
+    request<{
+      ok: boolean;
+      keys: KeyUsageItem[];
+      accounts: AccountUsageItem[];
+      rateLimitedCount?: number;
+    }>("/refresh-usage", {
       method: "POST",
     }),
   getConfig: () => request<PanelConfig>("/config"),

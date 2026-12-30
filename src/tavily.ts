@@ -161,28 +161,92 @@ export interface TavilyResearchStatusResponse {
   response_time?: number;
 }
 
-/** 官网 /api/account 返回的实时账户额度（带 appSession token 查询） */
-export interface TavilyAccountInfo {
-  email: string;
+/** 官方 GET /usage 返回的单 Key 用量 */
+export interface TavilyKeyUsage {
+  /** 该 Key 本计费周期已用 credits */
   usage: number;
-  limit: number;
-  planName: string;
-  /** 本计费周期开始时间（ISO 字符串，如 2026-08-01T05:34:43），用于精算套餐额度重置时间 */
-  lastReset: string | null;
-  /** 套餐额度重置周期：daily/weekly/monthly 等，配合 lastReset 推算下次重置时间 */
-  resetCycle: string | null;
-  /** PayGo 模式是否开启 */
-  paygo: boolean;
-  /** PayGo 当前已用额度（非 PayGo 或无数据时为 0） */
-  paygoUsage: number;
-  /** PayGo 用户设置的上限；非 PayGo 或未设置为 null */
-  paygoLimit: number | null;
+  /** 该 Key 的额度上限；null 表示该 Key 不单独限额（走所属账户的套餐额度） */
+  limit: number | null;
+  searchUsage: number;
+  extractUsage: number;
+  crawlUsage: number;
+  mapUsage: number;
+  researchUsage: number;
 }
 
-/** 官网 /api/account 响应解析结果，附带回写的新 token（用于自动续期） */
-export interface AccountInfoWithToken {
-  account: TavilyAccountInfo;
-  newToken: string | null;
+/** 官方 GET /usage 返回的所属账户用量 */
+export interface TavilyAccountUsage {
+  planName: string;
+  planUsage: number;
+  planLimit: number;
+  paygoUsage: number;
+  paygoLimit: number | null;
+  searchUsage: number;
+  extractUsage: number;
+  crawlUsage: number;
+  mapUsage: number;
+  researchUsage: number;
+}
+
+/** 官方 /usage 查询结果快照（同时用于 config.json 缓存） */
+export interface TavilyUsageSnapshot {
+  key: TavilyKeyUsage;
+  account: TavilyAccountUsage;
+}
+
+function asCount(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+function asNullableLimit(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+/**
+ * 将官方 /usage 响应（或 config.json 中持久化的快照）规范化为 TavilyUsageSnapshot。
+ * 缺少 key 或 account 对象时返回 null，由调用方决定报错或忽略。
+ */
+export function normalizeUsageSnapshot(raw: unknown): TavilyUsageSnapshot | null {
+  if (typeof raw !== "object" || raw === null) {
+    return null;
+  }
+  const record = raw as Record<string, unknown>;
+  const keyRaw = record.key;
+  const accountRaw = record.account;
+  if (
+    typeof keyRaw !== "object" ||
+    keyRaw === null ||
+    typeof accountRaw !== "object" ||
+    accountRaw === null
+  ) {
+    return null;
+  }
+  const k = keyRaw as Record<string, unknown>;
+  const a = accountRaw as Record<string, unknown>;
+  return {
+    key: {
+      usage: asCount(k.usage),
+      limit: asNullableLimit(k.limit),
+      searchUsage: asCount(k.search_usage),
+      extractUsage: asCount(k.extract_usage),
+      crawlUsage: asCount(k.crawl_usage),
+      mapUsage: asCount(k.map_usage),
+      researchUsage: asCount(k.research_usage),
+    },
+    account: {
+      planName:
+        typeof a.current_plan === "string" && a.current_plan.length > 0 ? a.current_plan : "unknown",
+      planUsage: asCount(a.plan_usage),
+      planLimit: asCount(a.plan_limit),
+      paygoUsage: asCount(a.paygo_usage),
+      paygoLimit: asNullableLimit(a.paygo_limit),
+      searchUsage: asCount(a.search_usage),
+      extractUsage: asCount(a.extract_usage),
+      crawlUsage: asCount(a.crawl_usage),
+      mapUsage: asCount(a.map_usage),
+      researchUsage: asCount(a.research_usage),
+    },
+  };
 }
 
 export class TavilyClientError extends Error {
@@ -333,6 +397,16 @@ export class TavilyClient {
     })) as TavilyMapResponse;
   }
 
+  /** 查询官方 /usage：当前 Key 及其所属账户的本计费周期用量（不消耗 credits） */
+  async getUsage(): Promise<TavilyUsageSnapshot> {
+    const body = await this.requestJson("/usage", { method: "GET" });
+    const snapshot = normalizeUsageSnapshot(body);
+    if (!snapshot) {
+      throw new Error("官方 /usage 响应格式异常");
+    }
+    return snapshot;
+  }
+
   /** 创建研究任务，返回 request_id（异步，需轮询状态） */
   async createResearch(params: TavilyResearchParams): Promise<TavilyResearchCreatedResponse> {
     return (await this.requestJson("/research", {
@@ -374,64 +448,4 @@ export class TavilyClient {
 
     return JSON.parse(responseBody) as TavilyResearchStatusResponse;
   }
-}
-
-/** 用官网 appSession token 查询实时账户额度（绕过公共 /usage 接口的计费周期滞后问题） */
-export async function getAccountUsageByToken(
-  appSessionToken: string,
-): Promise<AccountInfoWithToken> {
-  const response = await fetch("https://app.tavily.com/api/account", {
-    method: "GET",
-    headers: {
-      Cookie: `appSession=${appSessionToken}`,
-    },
-    signal: AbortSignal.timeout(TAVILY_REQUEST_TIMEOUT_MS),
-  });
-
-  if (!response.ok) {
-    throw new TavilyClientError(
-      `官网账户额度查询失败：HTTP ${response.status}`,
-      response.status,
-      await response.text(),
-    );
-  }
-
-  const body = (await response.json()) as {
-    usage?: number;
-    limit?: number;
-    current_plan?: string;
-    plan_display_name?: string;
-    email?: string;
-    last_reset?: string;
-    reset_cycle?: string;
-    paygo?: boolean;
-    paygo_usage?: number;
-    paygo_limit?: number | null;
-  };
-
-  // 捕获 Set-Cookie 中的新 appSession，用于自动续期
-  let newToken: string | null = null;
-  const setCookie = response.headers.get("set-cookie");
-  if (setCookie) {
-    const match = /appSession=([^;]+)/.exec(setCookie);
-    if (match?.[1]) {
-      newToken = match[1];
-    }
-  }
-
-  return {
-    account: {
-      email: body.email ?? "",
-      usage: body.usage ?? 0,
-      limit: body.limit ?? 0,
-      planName: body.plan_display_name ?? body.current_plan ?? "unknown",
-      lastReset: typeof body.last_reset === "string" ? body.last_reset : null,
-      resetCycle: typeof body.reset_cycle === "string" ? body.reset_cycle : null,
-      paygo: body.paygo === true,
-      paygoUsage: typeof body.paygo_usage === "number" ? body.paygo_usage : 0,
-      paygoLimit:
-        typeof body.paygo_limit === "number" && body.paygo_limit > 0 ? body.paygo_limit : null,
-    },
-    newToken,
-  };
 }

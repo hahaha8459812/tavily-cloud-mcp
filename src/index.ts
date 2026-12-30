@@ -1,4 +1,4 @@
-﻿import "dotenv/config";
+import "dotenv/config";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { randomUUID } from "node:crypto";
@@ -88,32 +88,34 @@ const SESSION_SCAN_INTERVAL_MS = 5 * 60 * 1000; // 每 5 分钟扫描一次过�
 const MAX_ACTIVE_SESSIONS = 100; // 并发会话上限，防止内存无限膨胀
 const MAX_BODY_BYTES = 1024 * 1024; // 请求体上限 1MB
 
-// 多密钥轮询池：支持多 API Key 轮询 + 429/401 故障转移 + 官网 token 实时额度
+// 多密钥轮询池：支持多 API Key 轮询 + 429/401 故障转移 + 官方 /usage 实时额度
 const keyPool = new TavilyKeyPool(loadTavilyApiKeyEntries());
-// 停用状态变化（429/432/433/401 停用、手动恢复、额度恢复、套餐缓存更新）时落盘 config.json
+// 停用状态变化（429/432/433/401 停用、手动恢复、额度恢复、用量快照更新）时落盘 config.json
 keyPool.setPersistCallback(() => persistKeys(keyPool));
+// 启动时立即落盘一次：清除旧版本 config.json 遗留的 accountToken / accountInfo 字段
+persistKeys(keyPool);
 
 // MCP 调用记录内存缓冲（仅内存，不持久化；重启清空），供面板"调用记录"页展示。
 // 条数上限从 config.json 读取（持久化配置），记录本身不落盘
 const callLog = new CallLog(loadConfig().callLogMaxEntries);
 keyPool.setCallLog(callLog);
 
-// 启动后异步预热各密钥额度缓存，保证管理面板首屏即可显示真实额度，无需手动刷新
-void keyPool.refreshUsage().catch((error) => {
+// 启动后异步预热各密钥额度缓存（官方 /usage），保证管理面板首屏即可显示真实额度，无需手动刷新
+void keyPool.refreshUsage(true).catch((error) => {
   console.error("启动预热额度缓存失败：", error instanceof Error ? error.message : error);
 });
 
-// 自动续期：每 6 小时用现有 appSession token 调官网接口，捕获 Set-Cookie 续期并持久化。
-// 传 force=true 跳过节流，确保周期内必定真正请求官网（节流是给 get_key_usage 等高频调用用的）。
-// 状态变化（token 续期/套餐缓存/额度恢复）由 keyPool 的 onPersist 回调负责落盘
-const ACCOUNT_TOKEN_RENEW_INTERVAL_MS = 6 * 60 * 60 * 1000;
+// 自动刷新额度：每 30 分钟查询一次官方 /usage（官方限流 10 次/10 分钟，留足余量）。
+// 同时负责探测 432 额度耗尽的密钥是否恢复：官方 /usage 显示额度可用时自动重新启用，
+// 不依赖官网内部 Cookie 接口，也无需计算精确的额度重置时间。
+const USAGE_REFRESH_INTERVAL_MS = 30 * 60 * 1000;
 setInterval(() => {
   void (async () => {
     await keyPool.refreshUsage(true);
   })().catch((error) => {
-    console.error("额度自动续期失败：", error instanceof Error ? error.message : error);
+    console.error("额度自动刷新失败：", error instanceof Error ? error.message : error);
   });
-}, ACCOUNT_TOKEN_RENEW_INTERVAL_MS);
+}, USAGE_REFRESH_INTERVAL_MS);
 
 /** 输出统一的错误响应 */
 function errorResult(message: string): {
@@ -609,7 +611,7 @@ function createMcpServer(): McpServer {
           keyCount: keyPool.size,
           keys: overview.keys,
           accounts: overview.accounts,
-          note: "apiKeyMasked 已脱敏；keyRemaining 为 null 表示该密钥额度无上限",
+          note: "apiKeyMasked 已脱敏；额度来自官方 /usage；keyRemaining 为 null 表示账户额度无上限或尚未查询",
         };
         return { content: [{ type: "text", text: JSON.stringify(payload, null, 2) }] };
       } catch (error) {

@@ -44,10 +44,10 @@ async function main() {
     const reenableBtn = await page.evaluate(() => {
       // 重新启用按钮是带 icon 的 text 类型按钮，位于卡片头部 space 内
       const btn = Array.from(document.querySelectorAll(".key-card-header .ant-btn"));
-      // 排除 token 编辑(EditOutlined)与删除(DeleteOutlined)，找 Rollback 按钮
-      return btn.length >= 3; // 停用态: 重新启用 + 编辑token + 删除
+      // 停用态卡片头部按钮：重新启用 + 编辑邮箱 + 删除
+      return btn.length >= 3;
     });
-    messages.push(`[${reenableBtn ? "OK" : "FAIL"}] 停用卡片有 3 个操作按钮（重新启用/编辑/删除）`);
+    messages.push(`[${reenableBtn ? "OK" : "FAIL"}] 停用卡片有 3 个操作按钮（重新启用/编辑邮箱/删除）`);
 
     // tooltip 验证：悬停徽标看 note
     await page.evaluate(() => {

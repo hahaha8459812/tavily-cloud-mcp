@@ -25,21 +25,13 @@ import {
   SafetyCertificateOutlined,
   PlusOutlined,
   DeleteOutlined,
-  SyncOutlined,
   EditOutlined,
   MailOutlined,
+  SyncOutlined,
   StopOutlined,
   RollbackOutlined,
-  CalendarOutlined,
 } from '@ant-design/icons'
 import { api, type StatusResponse, type KeyUsageItem } from '../api/client'
-
-/** 毫秒时间戳格式化为本地时间（用于套餐重置时间展示） */
-function formatQuotaReset(ms: number): string {
-  const date = new Date(ms)
-  const pad = (n: number) => String(n).padStart(2, '0')
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
-}
 
 /** 健康状态徽标：正常 / 限流中(429) / 额度耗尽(432) / 永久停用(433或401) */
 function HealthTag({ item }: { item: KeyUsageItem }) {
@@ -77,17 +69,17 @@ function HealthTag({ item }: { item: KeyUsageItem }) {
   )
 }
 
-/** 单张密钥额度卡片：有 token 显示实时额度，无 token 显示灰色提示并支持补填 */
+/** 单张密钥额度卡片：展示官方 /usage 的账户额度；尚未查询到时显示占位提示 */
 function KeyCard({
   item,
   onRemove,
-  onEditToken,
   onReenable,
+  onEditEmail,
 }: {
   item: KeyUsageItem
   onRemove: (keyId: string) => void
-  onEditToken: (item: KeyUsageItem) => void
   onReenable: (item: KeyUsageItem) => void
+  onEditEmail: (item: KeyUsageItem) => void
 }) {
   const planPercent =
     item.planLimit !== null && item.planLimit > 0
@@ -112,12 +104,12 @@ function KeyCard({
               <Button type="text" size="small" icon={<RollbackOutlined />} />
             </Popconfirm>
           )}
-          <Tooltip title={item.hasAccountToken ? '更新 Token' : '配置 Token'}>
+          <Tooltip title={item.email ? '修改邮箱' : '填写邮箱'}>
             <Button
               type="text"
               size="small"
               icon={<EditOutlined />}
-              onClick={() => onEditToken(item)}
+              onClick={() => onEditEmail(item)}
             />
           </Tooltip>
           <Popconfirm
@@ -130,27 +122,28 @@ function KeyCard({
         </Space>
       </div>
 
-      {item.hasAccountToken ? (
+      {item.email ? (
+        <div
+          style={{
+            fontSize: 12,
+            color: '#a5a5bd',
+            marginBottom: 10,
+            display: 'flex',
+            alignItems: 'center',
+            gap: 4,
+          }}
+        >
+          <MailOutlined style={{ color: '#8a8aa3' }} />
+          {item.email}
+        </div>
+      ) : null}
+
+      {item.planUsage !== null && item.planLimit !== null ? (
         <>
-          {item.email ? (
-            <div
-              style={{
-                fontSize: 12,
-                color: '#a5a5bd',
-                marginBottom: 10,
-                display: 'flex',
-                alignItems: 'center',
-                gap: 4,
-              }}
-            >
-              <MailOutlined style={{ color: '#8a8aa3' }} />
-              {item.email}
-            </div>
-          ) : null}
           <div style={{ marginBottom: 12 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
               <span style={{ fontSize: 12, color: '#8a8aa3' }}>
-                <Tooltip title="当前计费周期已用（Tavily 官网实时数据）">
+                <Tooltip title="当前计费周期已用（Tavily 官方 /usage 数据）">
                   <SafetyCertificateOutlined style={{ marginRight: 4 }} />
                   账户已用
                 </Tooltip>
@@ -174,26 +167,6 @@ function KeyCard({
               {item.keyRemaining === null ? '未知' : `${item.keyRemaining} Credits`}
             </span>
           </div>
-          {item.quotaResetAt !== null && (
-            <div
-              style={{
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'baseline',
-                marginTop: 6,
-                fontSize: 12,
-                color: '#8a8aa3',
-              }}
-            >
-              <span>
-                <Tooltip title="当前计费周期结束后额度重置（Tavily 官网 last_reset + 套餐周期推算）">
-                  <CalendarOutlined style={{ marginRight: 4 }} />
-                  套餐重置
-                </Tooltip>
-              </span>
-              <span style={{ color: '#a5a5bd' }}>{formatQuotaReset(item.quotaResetAt)}</span>
-            </div>
-          )}
         </>
       ) : (
         <div
@@ -203,18 +176,16 @@ function KeyCard({
             background: 'rgba(255,255,255,0.03)',
             border: '1px dashed rgba(255,255,255,0.12)',
             textAlign: 'center',
-            cursor: 'pointer',
           }}
-          onClick={() => onEditToken(item)}
         >
           <div style={{ fontSize: 22, color: '#4d4d63', marginBottom: 6 }}>
             <ThunderboltOutlined />
           </div>
           <div style={{ fontSize: 13, color: '#8a8aa3', marginBottom: 4 }}>
-            未配置 Token
+            暂无额度数据
           </div>
           <div style={{ fontSize: 12, color: '#6d6d85' }}>
-            配置后可查看实时额度（点击补填）
+            点击右上角「刷新额度」获取（官方 /usage）
           </div>
         </div>
       )}
@@ -230,11 +201,11 @@ export default function Dashboard() {
   const [modalOpen, setModalOpen] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [form] = Form.useForm()
-  // 编辑 Token
-  const [tokenModalOpen, setTokenModalOpen] = useState(false)
-  const [tokenEditing, setTokenEditing] = useState<KeyUsageItem | null>(null)
-  const [tokenSubmitting, setTokenSubmitting] = useState(false)
-  const [tokenForm] = Form.useForm()
+  // 编辑手动邮箱/备注
+  const [emailModalOpen, setEmailModalOpen] = useState(false)
+  const [emailEditing, setEmailEditing] = useState<KeyUsageItem | null>(null)
+  const [emailSubmitting, setEmailSubmitting] = useState(false)
+  const [emailForm] = Form.useForm()
 
   const loadStatus = async (refresh = false, silent = false) => {
     if (!silent) setRefreshing(true)
@@ -259,8 +230,12 @@ export default function Dashboard() {
   const handleRefresh = async () => {
     setRefreshing(true)
     try {
-      await api.refreshUsage()
-      message.success('额度已刷新')
+      const result = await api.refreshUsage()
+      if ((result.rateLimitedCount ?? 0) > 0) {
+        message.warning('官方 /usage 触发限流，相关密钥正在退避，稍后自动重试（不影响正常搜索）')
+      } else {
+        message.success('额度已刷新')
+      }
       await loadStatus(false, true)
     } catch (error) {
       message.error(error instanceof Error ? error.message : '刷新失败')
@@ -273,7 +248,7 @@ export default function Dashboard() {
     try {
       const values = await form.validateFields()
       setSubmitting(true)
-      await api.addKey((values.apiKey as string).trim(), (values.accountToken as string)?.trim() || undefined)
+      await api.addKey((values.apiKey as string).trim(), (values.email as string)?.trim() || undefined)
       message.success('密钥已添加')
       setModalOpen(false)
       form.resetFields()
@@ -308,35 +283,35 @@ export default function Dashboard() {
     }
   }
 
-  const openTokenModal = (item: KeyUsageItem) => {
-    setTokenEditing(item)
-    tokenForm.setFieldsValue({ accountToken: '' })
-    setTokenModalOpen(true)
+  const openEmailModal = (item: KeyUsageItem) => {
+    setEmailEditing(item)
+    emailForm.setFieldsValue({ email: item.email ?? '' })
+    setEmailModalOpen(true)
   }
 
-  const handleSaveToken = async () => {
-    if (!tokenEditing) return
+  const handleSaveEmail = async () => {
+    if (!emailEditing) return
     try {
-      const values = await tokenForm.validateFields()
-      setTokenSubmitting(true)
-      await api.updateKeyToken(tokenEditing.id, (values.accountToken as string).trim())
-      message.success('Token 已保存')
-      setTokenModalOpen(false)
-      await loadStatus(true, true)
+      const values = await emailForm.validateFields()
+      setEmailSubmitting(true)
+      await api.updateKeyEmail(emailEditing.id, ((values.email as string) ?? '').trim())
+      message.success('邮箱已保存')
+      setEmailModalOpen(false)
+      await loadStatus(false, true)
     } catch (error) {
       if (error instanceof Error && 'errorFields' in error) {
         return
       }
       message.error(error instanceof Error ? error.message : '保存失败')
     } finally {
-      setTokenSubmitting(false)
+      setEmailSubmitting(false)
     }
   }
 
   const keys = data?.keys ?? []
   const accounts = data?.accounts ?? []
   const activeKeys = keys.filter((key) => key.health === 'healthy').length
-  // 账户级口径：按 Tavily 账户去重后的 plan 用量合计，多 key 同账户不重复累计
+  // 账户级口径：按每个密钥对应的账户用量合计（本项目按“一号一 Key”设计，不做同账户去重）
   const totalPlanUsage = accounts.reduce((sum, account) => sum + account.planUsage, 0)
   const totalPlanLimit = accounts.reduce((sum, account) => sum + account.planLimit, 0)
   // 剩余总量：总额度 - 已用；额度无上限（limit 累计为 0）时显示未知
@@ -405,7 +380,7 @@ export default function Dashboard() {
               </div>
               <div className="plan-usage-info">
                 <div className="plan-usage-title">
-                  <Tooltip title="已配置 Token 的密钥实时额度合计（Tavily 官网数据）">
+                  <Tooltip title="各密钥的账户实时额度合计（Tavily 官方 /usage 数据；一号一 Key）">
                     账户 Plan 用量
                   </Tooltip>
                   <span className="plan-usage-percent">
@@ -463,8 +438,8 @@ export default function Dashboard() {
                 <KeyCard
                   item={key}
                   onRemove={(keyId) => void handleRemove(keyId)}
-                  onEditToken={(item) => openTokenModal(item)}
                   onReenable={(item) => void handleReenable(item)}
+                  onEditEmail={(item) => openEmailModal(item)}
                 />
               </Col>
             ))}
@@ -495,37 +470,36 @@ export default function Dashboard() {
             <Input.Password placeholder="tvly-xxx" autoComplete="off" />
           </Form.Item>
           <Form.Item
-            name="accountToken"
-            label="Token（可选）"
-            extra="从 app.tavily.com 的 Cookie（appSession）获取，用于实时查询额度；不填则密钥正常参与轮询但不展示额度。"
+            name="email"
+            label="邮箱 / 备注（可选）"
+            extra="仅用于在面板上区分账号，不参与额度查询；官方 /usage 不返回邮箱，可稍后修改。"
           >
-            <Input.Password placeholder="eyJhbGci..." autoComplete="off" />
+            <Input placeholder="name@example.com" autoComplete="off" maxLength={200} />
           </Form.Item>
           <div style={{ fontSize: 12, color: '#8a8aa3' }}>
-            添加后密钥立即进入轮询池；配置 Token 后额度自动刷新。
+            添加后密钥立即进入轮询池；额度通过官方 /usage 自动刷新（每 30 分钟）。
           </div>
         </Form>
       </Modal>
 
-      {/* 编辑/补填 Token */}
+      {/* 手动填写邮箱/备注 */}
       <Modal
-        title={`${tokenEditing?.hasAccountToken ? '更新' : '配置'} Token — ${tokenEditing?.apiKeyMasked ?? ''}`}
-        open={tokenModalOpen}
-        onOk={handleSaveToken}
-        confirmLoading={tokenSubmitting}
-        onCancel={() => setTokenModalOpen(false)}
+        title={`邮箱 / 备注 — ${emailEditing?.apiKeyMasked ?? ''}`}
+        open={emailModalOpen}
+        onOk={handleSaveEmail}
+        confirmLoading={emailSubmitting}
+        onCancel={() => setEmailModalOpen(false)}
         okText="保存"
         cancelText="取消"
         destroyOnClose
       >
-        <Form form={tokenForm} layout="vertical">
+        <Form form={emailForm} layout="vertical">
           <Form.Item
-            name="accountToken"
-            label="Token（appSession）"
-            rules={[{ required: true, message: '请输入 Token' }]}
-            extra="从 app.tavily.com 的 Cookie（appSession）获取；保存后立即查询实时额度。"
+            name="email"
+            label="邮箱 / 备注"
+            extra="仅用于面板区分账号，不参与额度查询；留空保存即清除。"
           >
-            <Input.Password placeholder="eyJhbGci..." autoComplete="off" />
+            <Input placeholder="name@example.com" autoComplete="off" maxLength={200} />
           </Form.Item>
         </Form>
       </Modal>

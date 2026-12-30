@@ -2,10 +2,11 @@ import "dotenv/config";
 import { TavilyKeyPool } from "../src/keyPool.js";
 
 /**
- * 验证密钥池故障转移逻辑：
+ * 验证密钥池故障转移与官方 /usage 额度查询（会发起真实 Tavily 搜索请求并消耗少量额度）：
  * 1. 无效 key（401）+ 有效 key，搜索应自动切到有效 key
  * 2. 无效 key 触发立即永久停用（401），池内无可用密钥时全部调用失败
- * 3. 额度查询概览脱敏
+ * 3. 官方 /usage 额度查询概览（脱敏，不再需要 Token/Cookie）
+ * 4. 官方用量快照随 getRawKeyEntries 持久化并可恢复
  */
 async function main() {
   const validKeys = (process.env.TAVILY_API_KEYS ?? "").split(",").filter(Boolean);
@@ -38,49 +39,48 @@ async function main() {
   }
   console.log(`[OK] 全部 5 次均失败（${failedCount}），密钥池最终抛出无可用密钥错误`);
 
-  console.log("[测试 3] 额度查询概览（脱敏 + token 两态）...");
+  console.log("[测试 3] 官方 /usage 额度查询概览（脱敏）...");
   const usagePool = new TavilyKeyPool(validKeys);
-  await usagePool.refreshUsage();
+  await usagePool.refreshUsage(true);
   const overview = usagePool.getUsageOverview();
   console.log(`[OK] 概览: ${JSON.stringify(overview)}`);
   if (!Array.isArray(overview.keys) || !Array.isArray(overview.accounts)) {
     throw new Error(`概览结构异常，应包含 keys 与 accounts 数组：${JSON.stringify(overview)}`);
   }
-  for (const item of overview.keys) {
-    if (item.apiKeyMasked.includes(validKeys[0]!.slice(0, 8))) {
-      console.log(`[OK] 密钥已脱敏: ${item.apiKeyMasked}`);
-    } else {
-      throw new Error(`脱敏失败，未包含有效 key 前缀：${item.apiKeyMasked}`);
-    }
-    if (item.apiKeyMasked.includes(item.apiKeyMasked.slice(-4)) === false) {
+  overview.keys.forEach((item, index) => {
+    const raw = validKeys[index]!;
+    const expectedPrefix = raw.slice(0, 8);
+    const expectedSuffix = raw.slice(-4);
+    if (!item.apiKeyMasked.startsWith(expectedPrefix) || !item.apiKeyMasked.endsWith(expectedSuffix)) {
       throw new Error(`脱敏格式异常：${item.apiKeyMasked}`);
     }
-    // 无 token 的 key：额度字段应为 null，hasAccountToken 应为 false
-    if (item.hasAccountToken !== false) {
-      throw new Error(`未配置 token 的 key hasAccountToken 应为 false：${JSON.stringify(item)}`);
+    console.log(`[OK] 密钥已脱敏: ${item.apiKeyMasked}`);
+    if (item.keyUsage === null || item.planLimit === null) {
+      throw new Error(`官方 /usage 未返回该 Key 的额度数据：${JSON.stringify(item)}`);
     }
-    if (item.keyUsage !== null || item.planLimit !== null) {
-      throw new Error(`未配置 token 的 key 额度字段应为 null：${JSON.stringify(item)}`);
-    }
+  });
+  if (overview.accounts.length !== validKeys.length) {
+    throw new Error(
+      `一号一 Key 时 accounts 应等于密钥数 ${validKeys.length}，实际 ${overview.accounts.length}`,
+    );
   }
-  console.log(`[OK] ${overview.keys.length} 把 key 均无 token，额度字段为 null（灰色态）`);
-  console.log(`[OK] accounts 数: ${overview.accounts.length}（无 token 时不参与账户统计）`);
+  console.log("[OK] 所有密钥均返回官方用量与套餐额度（无需 Token）");
 
-  console.log("[测试 4] updateKeyToken / getRawKeyEntries...");
-  const firstId = overview.keys[0]?.id;
-  if (!firstId) {
-    throw new Error("密钥池为空，无法测试 token 更新");
-  }
-  const updated = usagePool.updateKeyToken(firstId, "eyJhbGci.dummy-token");
-  if (!updated) {
-    throw new Error("updateKeyToken 返回 false");
-  }
+  console.log("[测试 4] 官方用量快照持久化与恢复...");
   const entries = usagePool.getRawKeyEntries();
-  const firstEntry = entries.find((e) => e.accountToken);
-  if (!firstEntry || firstEntry.accountToken !== "eyJhbGci.dummy-token") {
-    throw new Error(`token 更新后未正确写入：${JSON.stringify(entries)}`);
+  const serialized = JSON.stringify(entries);
+  if (serialized.includes("accountToken") || serialized.includes("accountInfo")) {
+    throw new Error(`持久化条目不应再包含 Token/旧账户缓存字段：${serialized}`);
   }
-  console.log("[OK] updateKeyToken 生效，getRawKeyEntries 包含 token");
+  if (entries.some((entry) => entry.usage === null)) {
+    throw new Error("刷新后持久化条目应包含 official usage 快照");
+  }
+  const restoredPool = new TavilyKeyPool(entries);
+  const restoredOverview = restoredPool.getUsageOverview();
+  if (restoredOverview.keys[0]?.keyUsage !== overview.keys[0]?.keyUsage) {
+    throw new Error("从持久化条目恢复后 keyUsage 应一致");
+  }
+  console.log("[OK] 官方用量快照持久化并可恢复");
 
   console.log("[通过] 密钥池全部测试通过");
 }

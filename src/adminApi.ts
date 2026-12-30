@@ -18,6 +18,7 @@ import {
  * - POST /api/login                   登录，返回 token
  * - GET  /api/status                  面板整体状态（密钥池概览 + 面板参数）
  * - POST /api/keys                    新增密钥
+ * - PUT  /api/keys/email              设置某把密钥的手动邮箱/备注（仅展示用）
  * - DELETE /api/keys?key=xxx          删除密钥
  * - POST /api/keys/re-enable          手动重新启用被停用的密钥
  * - POST /api/refresh-usage           刷新密钥池额度
@@ -233,17 +234,26 @@ export async function handleAdminApi(
         return true;
       }
 
-      case "/api/keys/token": {
+      case "/api/keys/email": {
         if (req.method !== "PUT") {
           sendJson(res, 405, { error: "Method not allowed" });
           return true;
         }
-        const body = (await readJsonBody(req)) as { id?: string; accountToken?: string };
+        const body = (await readJsonBody(req)) as { id?: string; email?: unknown };
         if (!body.id) {
           sendJson(res, 400, { error: "缺少 id 参数" });
           return true;
         }
-        const updated = keyPool.updateKeyToken(body.id, body.accountToken ?? null);
+        if (body.email !== undefined && body.email !== null && typeof body.email !== "string") {
+          sendJson(res, 400, { error: "email 需为字符串" });
+          return true;
+        }
+        const email = typeof body.email === "string" ? body.email.trim() : "";
+        if (email.length > 200) {
+          sendJson(res, 400, { error: "邮箱最多 200 个字符" });
+          return true;
+        }
+        const updated = keyPool.updateKeyEmail(body.id, email);
         if (!updated) {
           sendJson(res, 404, { error: "密钥不存在" });
           return true;
@@ -255,12 +265,17 @@ export async function handleAdminApi(
 
       case "/api/keys": {
         if (req.method === "POST") {
-          const body = (await readJsonBody(req)) as { apiKey?: string; accountToken?: string };
+          const body = (await readJsonBody(req)) as { apiKey?: string; email?: unknown };
           if (!body.apiKey) {
             sendJson(res, 400, { error: "缺少 apiKey 参数" });
             return true;
           }
-          const added = keyPool.addKey(body.apiKey.trim(), body.accountToken ?? null);
+          const email = typeof body.email === "string" ? body.email.trim() : "";
+          if (email.length > 200) {
+            sendJson(res, 400, { error: "邮箱最多 200 个字符" });
+            return true;
+          }
+          const added = keyPool.addKey(body.apiKey.trim(), null, null, email || null);
           if (!added) {
             sendJson(res, 400, { error: "密钥无效或已存在" });
             return true;
@@ -312,7 +327,15 @@ export async function handleAdminApi(
         // 刷新后状态变化由 keyPool 的 onPersist 回调负责落盘
         await keyPool.refreshUsage(true);
         const overview = keyPool.getUsageOverview();
-        sendJson(res, 200, { ok: true, keys: overview.keys, accounts: overview.accounts });
+        const rateLimitedCount = overview.keys.filter(
+          (key) => key.usageCooldownUntil !== null,
+        ).length;
+        sendJson(res, 200, {
+          ok: true,
+          keys: overview.keys,
+          accounts: overview.accounts,
+          rateLimitedCount,
+        });
         return true;
       }
 
@@ -431,15 +454,15 @@ export async function handleAdminApi(
   }
 }
 
-/** 将当前密钥池同步回 config.json，保证面板增删密钥、token 与停用状态/套餐缓存持久化 */
+/** 将当前密钥池同步回 config.json，保证面板增删密钥、停用状态与官方 /usage 快照持久化 */
 export function persistKeys(keyPool: TavilyKeyPool): void {
   const config = loadConfig() as AppConfig & { apiKeys?: unknown };
   // 可选字段为 null/undefined 时不写入，避免 config.json 中出现冗余 null
-  config.apiKeys = keyPool.getRawKeyEntries().map(({ key, accountToken, disableState, accountInfo }) => ({
+  config.apiKeys = keyPool.getRawKeyEntries().map(({ key, email, disableState, usage }) => ({
     key,
-    ...(accountToken ? { accountToken } : {}),
+    ...(email ? { email } : {}),
     ...(disableState ? { disableState } : {}),
-    ...(accountInfo ? { accountInfo } : {}),
+    ...(usage ? { usage } : {}),
   }));
   saveConfig(config);
 }

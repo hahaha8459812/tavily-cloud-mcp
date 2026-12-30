@@ -2,6 +2,7 @@ import { readFileSync, writeFileSync, renameSync, mkdirSync, statSync } from "no
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import crypto from "node:crypto";
+import type { TavilyUsageSnapshot } from "./tavily.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -20,30 +21,20 @@ export interface AdminCredentials {
 
 /**
  * 池内密钥条目。
- * accountToken 为官网 appSession JWT（可选），用于通过官网 /api/account 实时查询额度；
- * 未配置时该 key 不展示额度，仅正常参与轮询调用。
- * disableState 持久化停用状态（容器重启后恢复）；accountInfo 持久化最近一次套餐额度缓存
- * （含 lastReset/resetCycle，用于 432 精算重置时间，重启后免立即请求官网）。
+ * disableState 持久化停用状态（容器重启后恢复）；usage 持久化最近一次官方 /usage 查询快照
+ * （重启后即可展示额度，无需等待首次刷新）。旧版本遗留的 accountToken/accountInfo 字段读取时忽略，
+ * 并在启动后第一次落盘时自动清除。
  */
 export interface ApiKeyEntry {
   key: string;
-  accountToken?: string;
+  /** 手动填写的邮箱/备注，仅用于面板区分账号（官方 /usage 不返回邮箱） */
+  email?: string;
   disableState?: {
     reason: "rate_limited" | "quota_exhausted" | "disabled";
     until: number | null;
     note?: string;
   };
-  accountInfo?: {
-    email: string;
-    usage: number;
-    limit: number;
-    planName: string;
-    lastReset?: string | null;
-    resetCycle?: string | null;
-    paygo?: boolean;
-    paygoUsage?: number;
-    paygoLimit?: number | null;
-  };
+  usage?: TavilyUsageSnapshot;
 }
 
 /** config.json 的完整结构 */
@@ -174,20 +165,30 @@ export function loadConfig(): AppConfig {
   }
 }
 
-/** 读取配置中的密钥列表，兼容旧格式（纯字符串数组）与新格式（{key, accountToken} 数组） */
+/** 读取配置中的密钥列表，兼容旧格式（纯字符串数组）与新格式（{key, disableState, usage} 对象） */
 export function loadApiKeyEntries(): ApiKeyEntry[] {
   const appConfig = loadConfig();
   const rawEntries = appConfig.apiKeys ?? [];
-  return rawEntries.map((entry) =>
-    typeof entry === "string"
-      ? { key: entry }
-      : {
-          key: entry.key,
-          accountToken: entry.accountToken,
-          disableState: entry.disableState,
-          accountInfo: entry.accountInfo,
-        },
-  );
+  return rawEntries.map((entry) => {
+    if (typeof entry === "string") {
+      return { key: entry };
+    }
+    // 兼容旧版本：accountInfo.email 是之前官网内部接口返回的邮箱，
+    // 迁移为手动邮箱保留（旧 accountToken/accountInfo 其余字段忽略并清除）
+    const legacyEmail = (entry as unknown as { accountInfo?: { email?: unknown } }).accountInfo?.email;
+    const email =
+      typeof entry.email === "string"
+        ? entry.email
+        : typeof legacyEmail === "string"
+          ? legacyEmail
+          : undefined;
+    return {
+      key: entry.key,
+      ...(email ? { email } : {}),
+      disableState: entry.disableState,
+      usage: entry.usage,
+    };
+  });
 }
 
 /**

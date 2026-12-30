@@ -150,7 +150,7 @@ function isValidPanelExtractValue(key: string, value: unknown): boolean {
 }
 
 /**
- * 读取 Tavily API Key 条目列表（含可选 accountToken）。
+ * 读取 Tavily API Key 条目列表（含停用状态与官方 /usage 快照缓存）。
  * 优先级：config.json 的 apiKeys（面板管理，兼容旧 string[] 格式）> 环境变量 TAVILY_API_KEYS > 单个 TAVILY_API_KEY。
  */
 export function loadTavilyApiKeyEntries(): ApiKeyEntry[] {

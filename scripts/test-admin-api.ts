@@ -120,6 +120,43 @@ async function main() {
     }
     console.log(`[OK] 添加 key 成功，keyCount ${beforeCount} -> ${addResp.body.keyCount}`);
 
+    console.log("[测试 4b] 已移除的 Token 接口应返回 404...");
+    const tokenResp = await authedFetch(ctx, "/api/keys/token", {
+      method: "PUT",
+      body: { id: "any-id", accountToken: "dummy" },
+    });
+    if (tokenResp.status !== 404) {
+      throw new Error(`期望 /api/keys/token 返回 404，实际 ${tokenResp.status}`);
+    }
+    console.log("[OK] /api/keys/token 已移除（404）");
+
+    console.log("[测试 4c] 手动邮箱保存并返回概览...");
+    const emailList = await authedFetch(ctx, "/api/status");
+    const emailKey = emailList.body.keys?.[0];
+    if (!emailKey) {
+      throw new Error("未找到可设置邮箱的密钥");
+    }
+    const emailSave = await authedFetch(ctx, "/api/keys/email", {
+      method: "PUT",
+      body: { id: emailKey.id, email: "  owner@example.com  " },
+    });
+    if (emailSave.status !== 200) {
+      throw new Error(`保存邮箱失败：${JSON.stringify(emailSave)}`);
+    }
+    const emailAfter = await authedFetch(ctx, "/api/status");
+    const emailUpdated = emailAfter.body.keys?.find((k: { id: string }) => k.id === emailKey.id);
+    if (emailUpdated?.email !== "owner@example.com") {
+      throw new Error(`邮箱未按预期返回：${JSON.stringify(emailUpdated)}`);
+    }
+    console.log("[OK] 手动邮箱保存并返回概览");
+
+    console.log("[测试 4d] 刷新额度接口返回退避计数...");
+    const refreshResp = await authedFetch(ctx, "/api/refresh-usage", { method: "POST" });
+    if (refreshResp.status !== 200 || typeof refreshResp.body.rateLimitedCount !== "number") {
+      throw new Error(`刷新额度响应缺少 rateLimitedCount：${JSON.stringify(refreshResp)}`);
+    }
+    console.log(`[OK] 刷新接口返回 rateLimitedCount=${refreshResp.body.rateLimitedCount}`);
+
     console.log("[测试 5] 保存并读取面板参数（热修改数据层）...");
     const saveResp = await authedFetch(ctx, "/api/config", {
       method: "PUT",

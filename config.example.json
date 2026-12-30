@@ -13,7 +13,7 @@
   "apiKeys": [
     {
       "key": "tvly-your-real-api-key",
-      "accountToken": ""
+      "email": "your-account@example.com"
     }
   ]
 }
