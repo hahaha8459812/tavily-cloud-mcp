@@ -14,6 +14,7 @@ interface SettingsFormValues {
   chunks_per_source: number | null
   country: string
   auto_parameters: boolean
+  safe_search: boolean
   // Extract/Crawl 面板参数
   extract_include_images: boolean
   extract_include_favicon: boolean
@@ -62,6 +63,7 @@ export default function Settings() {
         chunks_per_source: (search.chunks_per_source as number) ?? null,
         country: (search.country as string) ?? '',
         auto_parameters: (search.auto_parameters as boolean) ?? false,
+        safe_search: (search.safe_search as boolean) ?? false,
         extract_include_images: (extract.include_images as boolean) ?? false,
         extract_include_favicon: (extract.include_favicon as boolean) ?? false,
         extract_depth: (extract.extract_depth as string) ?? 'basic',
@@ -96,6 +98,7 @@ export default function Settings() {
           chunks_per_source: values.chunks_per_source ?? undefined,
           country: values.country || undefined,
           auto_parameters: values.auto_parameters,
+          safe_search: values.safe_search,
         },
         {
           include_images: values.extract_include_images,
@@ -212,6 +215,14 @@ export default function Settings() {
           label="自动配置搜索参数"
           valuePropName="checked"
           extra="Tavily 根据查询内容自动调参；注意 search_depth 可能自动升为 advanced（2 积分/次），显式设置搜索深度可避免额外成本"
+        >
+          <Switch />
+        </Form.Item>
+        <Form.Item
+          name="safe_search"
+          label="安全搜索"
+          valuePropName="checked"
+          extra="过滤成人或不安全内容；fast / ultra-fast 搜索深度不支持该参数，同时设置可能被官方拒绝"
         >
           <Switch />
         </Form.Item>

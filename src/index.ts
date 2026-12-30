@@ -181,17 +181,69 @@ function createMcpServer(): McpServer {
           .array(z.string())
           .max(300)
           .optional()
-          .describe("仅在这些域名内搜索（用户要求在特定网站搜索时设为该网站域名），最多 300 个"),
+          .describe("在这些域名内搜索（默认硬过滤；配合 include_domains_mode=prefer 时优先但不排除其他网站），最多 300 个"),
         exclude_domains: z
           .array(z.string())
           .max(150)
           .optional()
           .describe("排除这些域名的搜索结果（用户要求排除某网站时设为该网站域名），最多 150 个"),
+        include_domains_mode: z
+          .enum(["restrict", "prefer"])
+          .optional()
+          .describe("include_domains 的应用方式：restrict 只返回这些域名（默认）；prefer 优先这些域名但也可返回其他网站；需同时提供 include_domains"),
+        language: z
+          .string()
+          .trim()
+          .min(1)
+          .max(50)
+          .optional()
+          .describe("按语言加权搜索结果：ISO 639-1 码（如 en、fr、zh-cn）或英文语言名（如 english、french）；建议查询词也用该语言"),
+        filter_by_language: z
+          .boolean()
+          .optional()
+          .describe("严格剔除与 language 不匹配的结果（默认只加权排序）；需同时提供 language"),
+        max_age_hours: z
+          .number()
+          .int()
+          .min(-1)
+          .max(720)
+          .optional()
+          .describe("结果缓存最大年龄（小时）：1-720 只接受该时间内的缓存，0 总是实时抓取，-1 从不实时抓取；实时抓取增加延迟，非付费计划高负载时可能返回 434"),
+        include_published_date: z
+          .boolean()
+          .optional()
+          .describe("每条结果返回 published_date（beta；topic=news 自动开启）"),
+        filter_by_published_date: z
+          .boolean()
+          .optional()
+          .describe("剔除无法识别发布日期或超出时间范围（time_range/start_date/end_date）的结果；设为 true 会同时开启 include_published_date"),
       },
     },
-    async ({ query, max_results, topic, time_range, start_date, end_date, exact_match, include_domains, exclude_domains }) => {
+    async ({
+      query,
+      max_results,
+      topic,
+      time_range,
+      start_date,
+      end_date,
+      exact_match,
+      include_domains,
+      exclude_domains,
+      include_domains_mode,
+      language,
+      filter_by_language,
+      max_age_hours,
+      include_published_date,
+      filter_by_published_date,
+    }) => {
       if (!query) {
         return errorResult("错误：query 参数不能为空");
+      }
+      if (include_domains_mode !== undefined && (!include_domains || include_domains.length === 0)) {
+        return errorResult("错误：include_domains_mode 需要同时提供 include_domains");
+      }
+      if (filter_by_language === true && !language) {
+        return errorResult("错误：filter_by_language 需要同时提供 language");
       }
 
       try {
@@ -205,6 +257,12 @@ function createMcpServer(): McpServer {
           exactMatch: exact_match,
           includeDomains: include_domains,
           excludeDomains: exclude_domains,
+          includeDomainsMode: include_domains_mode,
+          language,
+          filterByLanguage: filter_by_language,
+          maxAgeHours: max_age_hours,
+          includePublishedDate: include_published_date,
+          filterByPublishedDate: filter_by_published_date,
         };
 
         // 每次调用时实时读取面板配置，保证面板热修改即时生效

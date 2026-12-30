@@ -161,7 +161,7 @@ async function main() {
     const saveResp = await authedFetch(ctx, "/api/config", {
       method: "PUT",
       body: {
-        panelSearch: { include_favicon: true, chunks_per_source: 2 },
+        panelSearch: { include_favicon: true, chunks_per_source: 2, safe_search: true },
         panelExtractCrawl: { extract_depth: "advanced" },
       },
     });
@@ -171,6 +171,7 @@ async function main() {
     const getResp = await authedFetch(ctx, "/api/config");
     if (
       getResp.body.panelSearch?.include_favicon !== true ||
+      getResp.body.panelSearch?.safe_search !== true ||
       getResp.body.panelExtractCrawl?.extract_depth !== "advanced"
     ) {
       throw new Error(`读取配置与保存不一致：${JSON.stringify(getResp.body)}`);

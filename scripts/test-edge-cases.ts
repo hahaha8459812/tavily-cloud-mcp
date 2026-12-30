@@ -77,6 +77,53 @@ async function main() {
     const toolsResult = await client.listTools();
     console.log(`[OK] 正常连接成功，tools/list 返回 ${toolsResult.tools.length} 个工具`);
 
+    // 测试 5：web_search 已暴露 P1 新增查询参数
+    console.log("[测试 5] web_search 输入 schema 包含新增查询参数...");
+    const searchTool = toolsResult.tools.find((tool) => tool.name === "web_search");
+    if (!searchTool) {
+      throw new Error("未找到 web_search 工具");
+    }
+    const schemaProps = Object.keys(
+      (searchTool.inputSchema as { properties?: Record<string, unknown> }).properties ?? {},
+    );
+    for (const key of [
+      "include_domains_mode",
+      "language",
+      "filter_by_language",
+      "max_age_hours",
+      "include_published_date",
+      "filter_by_published_date",
+    ]) {
+      if (!schemaProps.includes(key)) {
+        throw new Error(`web_search 输入 schema 缺少 ${key}`);
+      }
+    }
+    console.log("[OK] web_search 已暴露 6 个新增查询参数");
+
+    // 测试 6：缺少前置参数时直接返回错误（不发起 Tavily 请求、不消耗额度）
+    console.log("[测试 6] 缺少前置参数时直接报错...");
+    const invalidCalls: Array<{ args: Record<string, unknown>; expected: string }> = [
+      {
+        args: { query: "test", include_domains_mode: "prefer" },
+        expected: "include_domains_mode 需要同时提供 include_domains",
+      },
+      {
+        args: { query: "test", filter_by_language: true },
+        expected: "filter_by_language 需要同时提供 language",
+      },
+    ];
+    for (const item of invalidCalls) {
+      const result = await client.callTool({ name: "web_search", arguments: item.args });
+      const text = result.content
+        .filter((c) => c.type === "text")
+        .map((c) => (c as { text: string }).text)
+        .join("\n");
+      if (!result.isError || !text.includes(item.expected)) {
+        throw new Error(`期望直接报错「${item.expected}」，实际 isError=${String(result.isError)} text=${text}`);
+      }
+    }
+    console.log("[OK] 前置校验生效，未发起 Tavily 请求");
+
     console.log("[通过] 边界行为测试全部通过");
   } catch (error) {
     console.error("[FAIL]", error);

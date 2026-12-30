@@ -1,4 +1,5 @@
 import { TavilyKeyPool } from "../src/keyPool.js";
+import { CallLog } from "../src/callLog.js";
 
 /**
  * 密钥池统一禁用模型与官方 /usage 额度查询的行为测试。
@@ -77,6 +78,7 @@ interface RecordedRequest {
   url: string;
   method: string;
   authorization: string | null;
+  body: string | null;
 }
 
 type FetchHandler = (request: RecordedRequest) => Response;
@@ -92,6 +94,7 @@ async function withFetchStub<T>(handler: FetchHandler, run: (requests: RecordedR
       url,
       method: init?.method ?? "GET",
       authorization: new Headers(init?.headers).get("authorization"),
+      body: typeof init?.body === "string" ? init.body : null,
     };
     requests.push(request);
     return handler(request);
@@ -401,6 +404,133 @@ async function main(): Promise<void> {
     },
   );
   console.log("[OK] /usage 429 退避通过");
+
+  console.log("[测试 10] Search 新增参数透传到官方 /search...");
+  await withFetchStub(
+    (request) => {
+      if (request.url.endsWith("/search")) {
+        return jsonResponse({ query: "fresh ai news", results: [] });
+      }
+      throw new Error(`未预期的请求：${request.method} ${request.url}`);
+    },
+    async (requests) => {
+      const pool = new TavilyKeyPool([KEY_A]);
+      await pool.search({
+        query: "fresh ai news",
+        includeDomains: ["example.com"],
+        includeDomainsMode: "prefer",
+        language: "zh-cn",
+        filterByLanguage: true,
+        maxAgeHours: 24,
+        includePublishedDate: true,
+        filterByPublishedDate: true,
+        safeSearch: true,
+      });
+      const searchRequest = requests.find((r) => r.url.endsWith("/search"));
+      assert(
+        searchRequest !== undefined && searchRequest.body !== null,
+        "应发出带请求体的 /search",
+      );
+      const body = JSON.parse(searchRequest!.body!) as Record<string, unknown>;
+      const expected: Record<string, unknown> = {
+        include_domains_mode: "prefer",
+        language: "zh-cn",
+        filter_by_language: true,
+        max_age_hours: 24,
+        include_published_date: true,
+        filter_by_published_date: true,
+        safe_search: true,
+      };
+      for (const [key, value] of Object.entries(expected)) {
+        assert(body[key] === value, `${key} 应透传为 ${JSON.stringify(value)}，实际=${JSON.stringify(body[key])}`);
+      }
+    },
+  );
+  console.log("[OK] Search 新增参数透传通过");
+
+  console.log("[测试 11] 研究状态查询带 include_usage=true，credits 进入调用记录...");
+  await withFetchStub(
+    (request) => {
+      if (request.url === "https://api.tavily.com/research/req-123?include_usage=true") {
+        return jsonResponse({
+          request_id: "req-123",
+          status: "completed",
+          content: "report",
+          sources: [],
+          usage: { credits: 16 },
+        });
+      }
+      throw new Error(`未预期的请求：${request.method} ${request.url}`);
+    },
+    async (requests) => {
+      const log = new CallLog(50);
+      const pool = new TavilyKeyPool([KEY_A]);
+      pool.setCallLog(log);
+      const result = await pool.getResearchStatus("req-123");
+      assert(result.usage?.credits === 16, "返回结果应包含 usage.credits");
+      assert(
+        requests.length === 1 &&
+          requests[0]!.url === "https://api.tavily.com/research/req-123?include_usage=true",
+        `查询状态应请求 /research/{id}?include_usage=true，实际=${requests[0]?.url}`,
+      );
+      const recent = log.getRecent();
+      assert(recent.length === 1, "调用记录应有一条");
+      assert(recent[0]!.credits === 16, `调用记录应记录 credits=16，实际=${recent[0]!.credits}`);
+      assert(
+        recent[0]!.success === true && recent[0]!.tool === "查询研究任务",
+        `调用记录工具名或成功状态异常：${JSON.stringify(recent[0])}`,
+      );
+    },
+  );
+  console.log("[OK] 研究状态 include_usage 与审计 credits 通过");
+
+  console.log("[测试 12] 错误详情透出与 434 提示，且不会误停用 Key...");
+  await withFetchStub(
+    (request) => {
+      if (request.url.endsWith("/search")) {
+        const body = request.body ? (JSON.parse(request.body) as { query?: string }) : {};
+        if (body.query === "flex") {
+          return jsonResponse(
+            {
+              detail: {
+                error: "Live content fetching is temporarily unavailable on your plan due to high demand.",
+              },
+            },
+            434,
+          );
+        }
+        return jsonResponse({ detail: { error: "Invalid language value." } }, 400);
+      }
+      throw new Error(`未预期的请求：${request.method} ${request.url}`);
+    },
+    async () => {
+      const pool = new TavilyKeyPool([KEY_A]);
+      let flexMessage = "";
+      try {
+        await pool.search({ query: "flex", maxAgeHours: 0 });
+      } catch (error) {
+        flexMessage = error instanceof Error ? error.message : String(error);
+      }
+      assert(flexMessage.includes("HTTP 434"), `434 错误应保留状态码：${flexMessage}`);
+      assert(
+        flexMessage.includes("Live content fetching is temporarily unavailable"),
+        `应透出官方 detail.error：${flexMessage}`,
+      );
+      assert(flexMessage.includes("max_age_hours"), `434 应提示可去掉 max_age_hours：${flexMessage}`);
+      let badMessage = "";
+      try {
+        await pool.search({ query: "bad" });
+      } catch (error) {
+        badMessage = error instanceof Error ? error.message : String(error);
+      }
+      assert(
+        badMessage.includes("HTTP 400") && badMessage.includes("Invalid language value."),
+        `400 应透出官方详情：${badMessage}`,
+      );
+      assert(pool.getUsageOverview().keys[0]!.health === "healthy", "400/434 不应停用密钥");
+    },
+  );
+  console.log("[OK] 错误详情与 434 提示通过");
 
   console.log("[通过] 密钥池禁用模型与官方 /usage 测试全部通过");
 }

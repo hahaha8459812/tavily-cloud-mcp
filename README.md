@@ -122,9 +122,11 @@ npm start           # 启动，默认端口 8080
 
 管理面板可统一配置（不对 AI 暴露，保存后立即生效）：
 
-- **Search**：搜索深度（basic/advanced/fast/ultra-fast，积分 1/2/1/1）、附带 LLM 答案、原始内容、图片、站点图标、每来源片段数、国家加权、自动参数（域名白名单/黑名单已改为 web_search 的 AI 调用参数）
+- **Search**：搜索深度（basic/advanced/fast/ultra-fast，积分 1/2/1/1）、附带 LLM 答案、原始内容、图片、站点图标、每来源片段数、国家加权、自动参数、安全搜索（过滤成人/不安全内容；fast 与 ultra-fast 搜索深度不支持，同时设置可能被官方拒绝）
 - **Extract/Crawl**：提取深度、内容格式、图片、站点图标
 - **工具开关**：可关闭高开销的深度研究工具（research_create / research_get_status，单次几十到上百积分）。关闭后 MCP 工具列表不再注册这两个工具；低开销工具（搜索/提取/爬取/地图）不受影响
+
+`web_search` 还支持 AI 按每次查询传入的检索参数：`topic`、`time_range`、`start_date`/`end_date`、`exact_match`、`include_domains`/`exclude_domains`、`include_domains_mode`（restrict/prefer）、`language`、`filter_by_language`、`max_age_hours`（-1~720，0 总是实时抓取）、`include_published_date`、`filter_by_published_date`。其中 `include_domains_mode` 需同时提供 `include_domains`，`filter_by_language=true` 需同时提供 `language`，否则工具直接报错。Tavily 返回的 4xx/5xx 错误会把官方 `detail.error` 原文透出给调用方；434（实时抓取容量不足）会附带“稍后重试或去掉 max_age_hours”的提示。
 
 ## 开发与测试
 

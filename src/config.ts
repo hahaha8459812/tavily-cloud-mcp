@@ -16,6 +16,7 @@ export interface PanelSearchConfig {
   chunksPerSource?: number;
   country?: string;
   autoParameters?: boolean;
+  safeSearch?: boolean;
 }
 
 /** 面板管控的 Extract/Crawl 输出偏好参数 */
@@ -120,6 +121,7 @@ function isValidPanelSearchValue(key: string, value: unknown): boolean {
     case "include_image_descriptions":
     case "include_favicon":
     case "auto_parameters":
+    case "safe_search":
       return typeof value === "boolean";
     case "chunks_per_source":
       // Search 面板参数的 chunks_per_source 官方限制 1-3（Extract 的 1-5 由 AI 参数控制）
@@ -220,6 +222,7 @@ export function loadPanelSearchConfig(): PanelSearchConfig {
   config.chunksPerSource = parseNumberEnv(process.env.TAVILY_CHUNKS_PER_SOURCE);
   config.country = process.env.TAVILY_COUNTRY || undefined;
   config.autoParameters = parseBooleanEnv(process.env.TAVILY_AUTO_PARAMETERS);
+  config.safeSearch = parseBooleanEnv(process.env.TAVILY_SAFE_SEARCH);
 
   return config;
 }
@@ -260,6 +263,9 @@ export function applyPanelSearchConfig(
   }
   if (panelConfig.autoParameters !== undefined) {
     merged.autoParameters = panelConfig.autoParameters;
+  }
+  if (panelConfig.safeSearch !== undefined) {
+    merged.safeSearch = panelConfig.safeSearch;
   }
 
   return merged;

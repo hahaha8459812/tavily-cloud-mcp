@@ -24,6 +24,20 @@ export interface TavilySearchParams {
   chunksPerSource?: number;
   includeDomains?: string[];
   excludeDomains?: string[];
+  /** include_domains 的应用方式：restrict 仅列出的域名（默认），prefer 优先但不排除其他网站 */
+  includeDomainsMode?: "restrict" | "prefer";
+  /** 按语言加权搜索（ISO 639-1 码或英文语言名） */
+  language?: string;
+  /** 严格过滤与 language 不匹配的结果（需同时提供 language） */
+  filterByLanguage?: boolean;
+  /** 结果缓存最大年龄（小时）：1-720、0 总是实时抓取、-1 从不实时抓取 */
+  maxAgeHours?: number;
+  /** 每条结果返回 published_date（beta；topic=news 自动开启） */
+  includePublishedDate?: boolean;
+  /** 剔除无法识别发布日期或超出时间范围的结果（自动开启 includePublishedDate） */
+  filterByPublishedDate?: boolean;
+  /** 过滤成人/不安全内容；fast 与 ultra-fast 搜索深度不支持 */
+  safeSearch?: boolean;
   country?: string;
   autoParameters?: boolean;
   /** 是否在响应中返回 usage（credits 消耗），供服务端审计记录使用 */
@@ -100,6 +114,9 @@ export interface TavilySearchResult {
   raw_content?: string;
   favicon?: string;
   images?: TavilyImage[];
+  /** 仅 include_published_date 开启（或 topic=news）时返回；无法识别时为 null */
+  published_date?: string | null;
+  id?: string;
 }
 
 export interface TavilySearchResponse {
@@ -159,6 +176,8 @@ export interface TavilyResearchStatusResponse {
   content?: string | Record<string, unknown>;
   sources?: { title: string; url: string; favicon?: string }[];
   response_time?: number;
+  /** 仅查询时带 include_usage=true 才返回 */
+  usage?: { credits: number };
 }
 
 /** 官方 GET /usage 返回的单 Key 用量 */
@@ -275,6 +294,65 @@ function parseRetryAfterMs(retryAfter: string | null): number | null {
   return Number.isFinite(dateMs) ? Math.max(dateMs - Date.now(), 0) : null;
 }
 
+/**
+ * 从 Tavily 错误响应体中提取可读说明。
+ * 兼容官方常见结构：{detail:{error:string}}、{detail:string}、{error:string}，
+ * 以及 422 校验错误的 detail 数组（[{loc, msg}]）。解析失败时退回截断后的纯文本。
+ */
+function extractErrorDetail(body: string): string | null {
+  if (!body) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(body) as { detail?: unknown; error?: unknown };
+    const detail = parsed.detail;
+    if (typeof detail === "string" && detail.trim().length > 0) {
+      return detail.trim();
+    }
+    if (Array.isArray(detail)) {
+      const messages = detail
+        .map((item) => {
+          if (typeof item !== "object" || item === null) {
+            return null;
+          }
+          const record = item as { msg?: unknown; loc?: unknown };
+          if (typeof record.msg !== "string") {
+            return null;
+          }
+          const where = Array.isArray(record.loc) ? record.loc.join(".") : "";
+          return where ? `${where}: ${record.msg}` : record.msg;
+        })
+        .filter((item): item is string => item !== null);
+      if (messages.length > 0) {
+        return messages.join("; ");
+      }
+    }
+    if (detail && typeof detail === "object") {
+      const nested = (detail as { error?: unknown }).error;
+      if (typeof nested === "string" && nested.trim().length > 0) {
+        return nested.trim();
+      }
+    }
+    if (typeof parsed.error === "string" && parsed.error.trim().length > 0) {
+      return parsed.error.trim();
+    }
+  } catch {
+    // 非 JSON 响应体：退回纯文本说明
+  }
+  const text = body.trim();
+  return text.length > 0 ? text.slice(0, 300) : null;
+}
+
+/** 统一构造带官方错误说明的异常文案；434 附加中文处理提示 */
+function buildApiErrorMessage(prefix: string, status: number, body: string): string {
+  const detail = extractErrorDetail(body);
+  const hint =
+    status === 434
+      ? "（官方实时抓取容量不足：请稍后重试，或暂时去掉 max_age_hours 改用缓存）"
+      : "";
+  return `${prefix}：HTTP ${status}${detail ? `：${detail}` : ""}${hint}`;
+}
+
 export class TavilyClient {
   constructor(private readonly apiKey: string) {
     if (!apiKey) {
@@ -300,7 +378,7 @@ export class TavilyClient {
 
     if (!response.ok) {
       throw new TavilyClientError(
-        `Tavily API 请求失败：HTTP ${response.status}`,
+        buildApiErrorMessage("Tavily API 请求失败", response.status, responseBody),
         response.status,
         responseBody,
         parseRetryAfterMs(response.headers.get("retry-after")),
@@ -331,6 +409,13 @@ export class TavilyClient {
         chunks_per_source: params.chunksPerSource,
         include_domains: params.includeDomains,
         exclude_domains: params.excludeDomains,
+        include_domains_mode: params.includeDomainsMode,
+        language: params.language,
+        filter_by_language: params.filterByLanguage,
+        max_age_hours: params.maxAgeHours,
+        include_published_date: params.includePublishedDate,
+        filter_by_published_date: params.filterByPublishedDate,
+        safe_search: params.safeSearch,
         country: params.country,
         auto_parameters: params.autoParameters,
         include_usage: params.includeUsage,
@@ -425,7 +510,7 @@ export class TavilyClient {
   /** 查询研究任务状态：200=完成/失败，202=处理中 */
   async getResearchStatus(requestId: string): Promise<TavilyResearchStatusResponse> {
     const response = await fetch(
-      `${TAVILY_API_BASE_URL}/research/${encodeURIComponent(requestId)}`,
+      `${TAVILY_API_BASE_URL}/research/${encodeURIComponent(requestId)}?include_usage=true`,
       {
         method: "GET",
         headers: {
@@ -439,7 +524,7 @@ export class TavilyClient {
 
     if (!response.ok && response.status !== 202) {
       throw new TavilyClientError(
-        `Tavily 研究任务查询失败：HTTP ${response.status}`,
+        buildApiErrorMessage("Tavily 研究任务查询失败", response.status, responseBody),
         response.status,
         responseBody,
         parseRetryAfterMs(response.headers.get("retry-after")),
